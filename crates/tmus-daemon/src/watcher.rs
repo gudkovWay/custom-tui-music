@@ -23,10 +23,13 @@ pub async fn run_state_watcher(app: Arc<App>) {
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut last_track: Option<TrackId> = None;
-    let mut last_status = PlaybackStatus::Stopped;
-    let mut last_duration: Option<Duration> = None;
-    let mut last_queue = (0usize, None);
+    let initial = app.player.state().await;
+    let mut last_track: Option<TrackId> = initial.track.as_ref().map(|t| t.id.clone());
+    let mut last_status = initial.status;
+    let mut last_duration: Option<Duration> = initial.duration;
+    let mut last_error: Option<String> = initial.last_error;
+    let mut last_offline = initial.offline;
+    let mut last_queue = (initial.queue_len, initial.queue_index);
 
     loop {
         // Тик нужен позиции, сигнал — всему остальному: первый из двух
@@ -51,13 +54,18 @@ pub async fn run_state_watcher(app: Arc<App>) {
                 queue_index: state.queue_index,
             });
             app.emit(Event::StateChanged { state: state.clone() });
-        } else if state.status != last_status || state.duration != last_duration {
-            // Длительность приезжает от mpv позже загрузки, и без её
-            // рассылки бар до следующей смены трека рисовал бы `--:--`.
+        } else if state.status != last_status
+            || state.duration != last_duration
+            || state.last_error != last_error
+            || state.offline != last_offline
+        {
+            // Длительность, ошибка и флаг офлайн-кэша приезжают асинхронно.
             app.emit(Event::StateChanged { state: state.clone() });
         }
         last_status = state.status;
         last_duration = state.duration;
+        last_error = state.last_error.clone();
+        last_offline = state.offline;
 
         let queue = (state.queue_len, state.queue_index);
         if queue != last_queue {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use tokio::sync::Mutex;
-use tmus_core::model::{EqState, EQ_FREQUENCIES_HZ, EQ_GAIN_LIMIT_DB, PlaybackStatus, TrackId};
+use tmus_core::model::{EqState, EQ_FREQUENCIES_HZ, PlaybackStatus, TrackId};
 use tmus_core::protocol::PlayerState;
 use tmus_provider::{ProviderError, Registry};
 
@@ -344,11 +344,11 @@ impl Player {
                     provider,
                     reason,
                 })) => {
+                    if self.generation() != my_gen {
+                        return Ok(PlayOutcome::Playing);
+                    }
                     tracing::warn!(track = %track_id, reason = %reason, "трек нельзя воспроизвести");
                     *self.inner.last_error.lock().await = Some(reason.clone());
-                    // Окно перехода закрываем до промотки: висящий
-                    // `pending` отказавшего трека иначе пережил бы
-                    // конец очереди и залип бы в баре.
                     self.transition_failed(track_id).await;
                     let streak = self
                         .inner
@@ -358,11 +358,6 @@ impl Player {
                     match failure_action(streak) {
                         FailureAction::Advance => {
                             tracing::warn!(track = %track_id, streak, "трек нельзя воспроизвести — перехожу к следующему");
-                            // Исход решает цикл промотки в
-                            // `resolve_and_play` (вплоть до `Stop` или
-                            // конца очереди): на этой попытке ошибку не
-                            // отдаём наверх, чтобы внешняя обработка
-                            // сбоя не затёрла состояние.
                             return Ok(PlayOutcome::Advance);
                         }
                         FailureAction::Stop => {
@@ -382,9 +377,25 @@ impl Player {
             return Ok(PlayOutcome::Playing);
         };
 
-        // Последняя проверка перед mpv.load: устаревшая команда не должна
-        // перебить свежий трек. Status/position/duration тоже выставляем
-        // только здесь — раньше они портили бы состояние живой команды.
+        if self.generation() != my_gen {
+            return Ok(PlayOutcome::Playing);
+        }
+        if let Err(e) = self.inner.mpv.load(&source).await {
+            if self.generation() == my_gen {
+                self.transition_failed(track_id).await;
+            }
+            return Err(e.into());
+        }
+        if self.generation() != my_gen {
+            return Ok(PlayOutcome::Playing);
+        }
+        *self.inner.last_error.lock().await = None;
+        if let Err(e) = self.inner.mpv.pause(false).await {
+            if self.generation() == my_gen {
+                self.transition_failed(track_id).await;
+            }
+            return Err(e.into());
+        }
         if self.generation() != my_gen {
             return Ok(PlayOutcome::Playing);
         }
@@ -392,19 +403,6 @@ impl Player {
         *self.inner.paused.lock().await = false;
         *self.inner.position.lock().await = None;
         *self.inner.duration.lock().await = None;
-        self.inner.mpv.load(&source).await?;
-        // Загрузка прошла — прошлый сбой больше не характеризует
-        // состояние плеера: иначе причина 403 от мёртвой ссылки висела
-        // бы в `tmus status` до конца сессии.
-        *self.inner.last_error.lock().await = None;
-        // Паузу обязаны снять явно: `pause` у mpv глобальный и
-        // `loadfile` его не сбрасывает. Без этого пауза (панель,
-        // медиа-клавиша, `Space` в TUI) плюс любая смена трека давали
-        // тишину при `status = Playing` — замерено: `tmus pause` +
-        // `tmus next` → mpv `pause=true`, `time-pos=0.001`, а демон
-        // отвечал `[Playing] 0:00`. Команда воспроизведения означает
-        // играть, а не «загрузить и молчать».
-        self.inner.mpv.pause(false).await?;
 
         let next = {
             let queue = self.inner.queue.lock().await;
@@ -414,34 +412,24 @@ impl Player {
             track_id: track_id.clone(),
             source,
         });
-        // Запрос исполнен: показываемый трек снова считается текущим.
-        // Гвардия обязательна — между резолвом и загрузкой могла прийти
-        // более новая команда и положить в pending свой трек.
         {
             let mut pending = self.inner.pending.lock().await;
             if pending.as_ref() == Some(track_id) {
                 *pending = None;
             }
         }
-        // Трек поехал: переход закончен, а состояние изменилось —
-        // будим вахтёра демона, чтобы бар узнал о смене трека сразу,
-        // а не следующим тиком опроса.
         self.inner
             .advancing
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.inner.changed.notify_one();
 
-        // Предзагрузка следующего: резолв заранее, чтобы смена трека не
-        // ждала yt-dlp. Ошибку здесь не пробрасываем — она проявится
-        // законным путём при переходе, а текущий трек не её виновник.
-        if let Some(next_id) = next {
+        // Предзагрузка следующего: пропускаем самопредзагрузку того же трека
+        // (LoopMode::Track или 1-трековый LoopMode::Queue), чтобы не гонять лишний yt-dlp.
+        if let Some(next_id) = next.filter(|n| n != track_id) {
             let this = self.clone();
             let preload_target = next_id.clone();
             let base_gen = self.generation();
             let handle = tokio::spawn(async move {
-                // Задержка, затем двойной gen-чек: серия скипов отменяет
-                // задачу до запуска yt-dlp; досидевшие до permit — те, кто
-                // ещё актуален на момент взятия семафора.
                 tokio::time::sleep(PRELOAD_DELAY).await;
                 if this.generation() != base_gen {
                     return;
@@ -456,19 +444,24 @@ impl Player {
                     return;
                 }
                 let result = this.resolve(&preload_target).await;
-                drop(permit);
-                // Результат кладём БЕЗ проверки gen: слот адресован по id
-                // трека, и вытеснившая команда заберёт его сама — второй
-                // проверкой слота в `resolve_fresh`, уже после семафора.
-                // Прежняя проверка выбрасывала готовый источник ровно
-                // тогда, когда он нужнее всего: в момент скипа gen уже
-                // сдвинут, а слот «следующего» — это и есть цель скипа.
+                // Кладём результат в слот ДО освобождения семафора, чтобы
+                // проснувшийся resolve_fresh гарантированно увидел предзагрузку.
                 match result {
-                    Ok(source) => *this.inner.preloaded.lock().await = Some((preload_target, source)),
-                    Err(e) => tracing::debug!(track = %preload_target, error = %e, "предзагрузка следующего трека не удалась"),
+                    Ok(source) => {
+                        *this.inner.preloaded.lock().await = Some((preload_target, source));
+                    }
+                    Err(e) => tracing::debug!(
+                        track = %preload_target,
+                        error = %e,
+                        "предзагрузка следующего трека не удалась"
+                    ),
                 }
+                drop(permit);
             });
-            *self.inner.preload_task.lock().await = Some((next_id, handle));
+            let mut slot = self.inner.preload_task.lock().await;
+            if let Some((_, prev)) = slot.replace((next_id, handle)) {
+                prev.abort();
+            }
         }
         Ok(PlayOutcome::Playing)
     }
@@ -567,7 +560,9 @@ impl Player {
         } {
             Ok(source) => source,
             Err(e) => {
-                self.transition_failed(track_id).await;
+                if self.generation() == my_gen {
+                    self.transition_failed(track_id).await;
+                }
                 return Err(e);
             }
         };
@@ -627,11 +622,12 @@ impl Player {
             },
         };
         let track = index.and_then(|i| queue.track_at(i)).cloned();
-        let offline = current
-            .as_ref()
-            .map(|c| c.source.is_local())
-            .unwrap_or(false);
         let switching = pending.is_some() && pending != current.as_ref().map(|c| c.track_id.clone());
+        let offline = if switching {
+            false
+        } else {
+            current.as_ref().is_some_and(|c| c.source.is_local())
+        };
         let (position, duration) = if switching {
             (None, None)
         } else {
@@ -673,23 +669,70 @@ impl Player {
         }
         .map(|t| t.id)?;
 
-        if let Some((_, handle)) = self.inner.skip_settle.lock().await.take() {
-            handle.abort();
-        }
+        // Сдвигаем поколение сразу, чтобы отменить висящие предзагрузки/резолвы,
+        // и объявляем целевой трек в pending без 120мс задержки UI.
+        self.next_generation();
+        self.reset_failure_streak();
+        *self.inner.pending.lock().await = Some(id.clone());
+        self.inner.changed.notify_one();
+
         let this = self.clone();
         let target = id.clone();
+        let mut slot = self.inner.skip_settle.lock().await;
+        if let Some((_, handle)) = slot.take() {
+            handle.abort();
+        }
         let handle = tokio::spawn(async move {
             tokio::time::sleep(SKIP_SETTLE).await;
             if let Err(e) = this.resolve_and_play(&target).await {
                 tracing::warn!(track = %target, error = %e, "скип не удался");
             }
         });
-        *self.inner.skip_settle.lock().await = Some((id.clone(), handle));
+        *slot = Some((id.clone(), handle));
         Some(id)
+    }
+
+    /// Остановить воспроизведение и отменить все отложенные резолвы/скипы.
+    pub async fn stop_playback(&self) -> Result<(), PlayerError> {
+        self.next_generation();
+        if let Some((_, handle)) = self.inner.skip_settle.lock().await.take() {
+            handle.abort();
+        }
+        if let Some((_, handle)) = self.inner.preload_task.lock().await.take() {
+            handle.abort();
+        }
+        self.inner
+            .advancing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        *self.inner.pending.lock().await = None;
+        *self.inner.current.lock().await = None;
+        *self.inner.position.lock().await = None;
+        *self.inner.duration.lock().await = None;
+        *self.inner.status.lock().await = PlaybackStatus::Stopped;
+        self.inner.mpv.stop().await?;
+        self.inner.changed.notify_one();
+        Ok(())
+    }
+
+    /// Сбросить счётчик подряд идущих сбоев при ручном выборе пользователя.
+    pub fn reset_failure_streak(&self) {
+        self.inner
+            .failure_streak
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Обновить кэшированную позицию (например после явного Seek на паузе).
+    pub async fn set_cached_position(&self, position: Option<std::time::Duration>) {
+        *self.inner.position.lock().await = position;
+        self.inner.changed.notify_one();
     }
 
     /// Громкость: обновить свою копию и mpv.
     pub async fn set_volume(&self, volume: f64) -> Result<(), PlayerError> {
+        if !volume.is_finite() {
+            return Err(MpvError::Command("недопустимое значение громкости".into()).into());
+        }
+        let volume = volume.clamp(0.0, 100.0);
         self.inner.mpv.set_volume(volume).await?;
         *self.inner.volume.lock().await = volume;
         Ok(())
@@ -701,10 +744,7 @@ impl Player {
     /// свойством `af`. Порядок «сначала mpv, потом копия» сознательный:
     /// при ошибке IPC копия остаётся честной — применён не она.
     pub async fn set_equalizer(&self, eq: EqState) -> Result<(), PlayerError> {
-        let mut eq = eq;
-        for gain in &mut eq.bands {
-            *gain = gain.clamp(-EQ_GAIN_LIMIT_DB, EQ_GAIN_LIMIT_DB);
-        }
+        let eq = eq.sanitized();
         self.inner.mpv.set_audio_filter(&eq_af_graph(&eq)).await?;
         *self.inner.equalizer.lock().await = eq;
         Ok(())
@@ -840,9 +880,18 @@ impl Player {
                     }
                 }
                 MpvEvent::Restarted => {
-                    // Супервизор существует ради продолжения игры: после
-                    // рестарта mpv пуст, поэтому текущий трек запускаем
-                    // заново — как это делает on_track_end для следующего.
+                    // Восстанавливаем актуальную громкость и эквалайзер в новом процессе mpv.
+                    let vol = *self.inner.volume.lock().await;
+                    let eq = self.inner.equalizer.lock().await.clone();
+                    if let Err(e) = self.inner.mpv.set_volume(vol).await {
+                        tracing::warn!(%e, "восстановление громкости после рестарта mpv не удалось");
+                    }
+                    if eq.enabled {
+                        if let Err(e) = self.inner.mpv.set_audio_filter(&eq_af_graph(&eq)).await {
+                            tracing::warn!(%e, "восстановление эквалайзера после рестарта mpv не удалось");
+                        }
+                    }
+                    let was_playing = *self.inner.status.lock().await == PlaybackStatus::Playing;
                     let current = self
                         .inner
                         .current
@@ -850,8 +899,8 @@ impl Player {
                         .await
                         .as_ref()
                         .map(|c| c.track_id.clone());
-                    match current {
-                        Some(id) => {
+                    match (was_playing, current) {
+                        (true, Some(id)) => {
                             self.inner
                                 .advancing
                                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -864,8 +913,7 @@ impl Player {
                                 self.inner.changed.notify_one();
                             }
                         }
-                        None => {
-                            // Играть было нечего — прежнее поведение.
+                        _ => {
                             *self.inner.status.lock().await = PlaybackStatus::Stopped;
                             *self.inner.position.lock().await = None;
                             self.inner

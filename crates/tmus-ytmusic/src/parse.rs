@@ -30,7 +30,11 @@ const SEPARATOR: char = '•';
 /// browse-id для запроса треков плейлиста.
 #[must_use]
 pub(crate) fn playlist_browse_id(playlist_id: &str) -> String {
-    format!("{BROWSE_PREFIX}{playlist_id}")
+    if playlist_id.starts_with(BROWSE_PREFIX) {
+        playlist_id.to_owned()
+    } else {
+        format!("{BROWSE_PREFIX}{playlist_id}")
+    }
 }
 
 /// Обратное преобразование: в ответах browse-id приходит уже с `VL`.
@@ -61,7 +65,7 @@ pub(crate) fn parse_duration(text: &str) -> Option<Duration> {
         if count > 0 && value > 59 {
             return None;
         }
-        seconds = seconds * 60 + value;
+        seconds = seconds.checked_mul(60)?.checked_add(value)?;
         count += 1;
     }
 
@@ -703,10 +707,13 @@ fn is_metadata(text: &str) -> bool {
     if cleaned.len() == 4 && cleaned.bytes().all(|byte| byte.is_ascii_digit()) {
         return true;
     }
-    // Единица измерения — последнее слово: «12 songs», «3.2M subscribers».
-    // По началу строки проверять нельзя — под него попадёт альбом
-    // «Songs for the Deaf».
-    const UNITS: [&str; 8] = [
+    const TYPE_LABELS: [&str; 3] = ["video", "song", "episode"];
+    if TYPE_LABELS.contains(&cleaned) {
+        return true;
+    }
+    const UNITS: [&str; 10] = [
+        "play",
+        "plays",
         "song",
         "songs",
         "track",
@@ -716,10 +723,13 @@ fn is_metadata(text: &str) -> bool {
         "subscriber",
         "subscribers",
     ];
-    cleaned
-        .split_whitespace()
-        .last()
-        .is_some_and(|last| UNITS.contains(&last))
+    let mut words = cleaned.split_whitespace().rev();
+    if let (Some(last), Some(prev)) = (words.next(), words.next()) {
+        if UNITS.contains(&last) && prev.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Длительность: последняя колонка целиком, а если её нет — служебный
@@ -761,7 +771,7 @@ fn largest_thumbnail(item: &Value) -> Option<String> {
             let url = thumbnail.get("url").and_then(Value::as_str)?;
             let width = thumbnail.get("width").and_then(Value::as_u64).unwrap_or(0);
             let height = thumbnail.get("height").and_then(Value::as_u64).unwrap_or(0);
-            Some((width * height, url))
+            Some((width.saturating_mul(height), url))
         })
         .max_by_key(|(area, _)| *area)
         .map(|(_, url)| url.to_owned())

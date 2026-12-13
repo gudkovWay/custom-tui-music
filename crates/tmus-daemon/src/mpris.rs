@@ -51,15 +51,19 @@ fn sanitize_component(part: &str) -> String {
 fn track_object_path(track: Option<&Track>) -> ObjectPath<'static> {
     let raw = match track {
         None => NO_TRACK_PATH.to_owned(),
-        Some(t) => format!(
-            "/tmus/track/{}/{}",
-            sanitize_component(t.id.provider.0),
-            sanitize_component(&t.id.id),
-        ),
+        Some(t) => {
+            let prov = sanitize_component(t.id.provider.0);
+            let id = sanitize_component(&t.id.id);
+            if prov.is_empty() || id.is_empty() {
+                NO_TRACK_PATH.to_owned()
+            } else {
+                format!("/tmus/track/{prov}/{id}")
+            }
+        }
     };
-    // Санитайзер гарантирует легальность; паника здесь была бы багом
-    // санитайзера, а не обработкой ошибок.
-    ObjectPath::try_from(raw).expect("sanitized track path must be a valid object path")
+    ObjectPath::try_from(raw).unwrap_or_else(|_| {
+        ObjectPath::try_from(NO_TRACK_PATH).expect("static NO_TRACK_PATH is valid")
+    })
 }
 
 /// `mpris:length` — микросекунды **i64**. Ошибка в единицах или знаке
@@ -76,11 +80,14 @@ fn length_micros(d: Duration) -> i64 {
 /// Без перевода ползунок в панели всегда стоит в максимуме: клиент
 /// читает 37 и трактует как 3700%.
 fn volume_to_mpris(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
     (v / 100.0).clamp(0.0, 1.0)
 }
 
-fn volume_from_mpris(v: f64) -> f64 {
-    (v * 100.0).clamp(0.0, 100.0)
+fn volume_from_mpris(v: f64) -> Option<f64> {
+    v.is_finite().then(|| (v * 100.0).clamp(0.0, 100.0))
 }
 
 /// Метаданные `Metadata` из трека. Ключи — ровно те, что читает
@@ -114,25 +121,44 @@ fn build_metadata(track: &Track) -> HashMap<String, Value<'static>> {
     md
 }
 
+fn build_metadata_with_duration(
+    track: &Track,
+    fallback_duration: Option<Duration>,
+) -> HashMap<String, Value<'static>> {
+    let mut md = build_metadata(track);
+    if !md.contains_key("mpris:length") {
+        if let Some(d) = fallback_duration {
+            md.insert("mpris:length".into(), Value::I64(length_micros(d)));
+        }
+    }
+    md
+}
+
 // --- свойства из снимка состояния ---
 
 /// Чистые вычисления отдельных свойств из снимка — один источник и для
 /// геттеров, и для пакета `PropertiesChanged`, иначе сигнал и ответ на
 /// запрос свойства рано или поздно разойдутся.
 fn can_go_next_of(state: &PlayerState) -> bool {
+    if state.queue_len == 0 {
+        return false;
+    }
+    if state.loop_mode == LoopMode::Queue || state.shuffle {
+        return state.queue_len > 1;
+    }
     state.queue_index.is_some_and(|i| i + 1 < state.queue_len)
 }
 
 fn can_go_previous_of(state: &PlayerState) -> bool {
+    if state.queue_len == 0 {
+        return false;
+    }
+    if state.loop_mode == LoopMode::Queue || state.shuffle {
+        return state.queue_len > 1;
+    }
     state.queue_index.unwrap_or(0) > 0
 }
 
-/// Полный набор свойств для одного `PropertiesChanged` на интерфейсе
-/// `org.mpris.MediaPlayer2.Player`. Замер `dbus-monitor` до коалесинга:
-/// 40 сигналов (4 раунда × 10 свойств) на один `tmus next` — каждое
-/// будило бар noctalia и заставляло перечитывать свойства. Теперь весь
-/// набор уходит одним сообщением; клиент по-прежнему видит те же имена
-/// и может фильтровать по ним, как делает noctalia.
 fn state_properties(state: &PlayerState) -> HashMap<&'static str, Value<'static>> {
     let mut props: HashMap<&'static str, Value<'static>> = HashMap::new();
     props.insert("PlaybackStatus", Value::from(state.status.as_mpris().to_owned()));
@@ -142,7 +168,7 @@ fn state_properties(state: &PlayerState) -> HashMap<&'static str, Value<'static>
     props.insert(
         "Metadata",
         match state.track.as_ref() {
-            Some(track) => Value::from(build_metadata(track)),
+            Some(track) => Value::from(build_metadata_with_duration(track, state.duration)),
             None => Value::from(HashMap::<String, Value<'static>>::new()),
         },
     );
@@ -167,24 +193,24 @@ struct StateCache {
 }
 
 impl StateCache {
-    /// Прочитать нужное поле под замком, без копирования снимка.
-    ///
-    /// Оболочка опрашивает `Position` покадрово, и полный `clone()`
-    /// снимка на каждый геттер — это трек, вектор артистов и все
-    /// строки заново: замерено 0.40 % CPU демона в потоке zbus на
-    /// покое. Замыкание синхронное, `await` внутрь не протащить.
     fn with<R>(&self, f: impl FnOnce(&PlayerState) -> R) -> R {
-        f(&self.state.read().expect("кэш состояния отравлен"))
+        f(&self.state.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// Полная копия — только там, где нужен весь снимок сразу
-    /// (пакет `PropertiesChanged`, правка позиции в цикле событий).
     fn snapshot(&self) -> PlayerState {
-        self.state.read().expect("кэш состояния отравлен").clone()
+        self.state.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn store(&self, state: PlayerState) {
-        *self.state.write().expect("кэш состояния отравлен") = state;
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = state;
+    }
+
+    fn update_position(&self, position: Duration, duration: Option<Duration>) {
+        let mut s = self.state.write().unwrap_or_else(|e| e.into_inner());
+        s.position = Some(position);
+        if duration.is_some() {
+            s.duration = duration;
+        }
     }
 }
 
@@ -200,11 +226,11 @@ impl Root {
     fn raise(&self) {}
 
     async fn quit(&self) -> zbus::fdo::Result<()> {
-        self.app
-            .handle(Cmd::Shutdown)
-            .await
-            .map(|_| ())
-            .map_err(mpris_error)
+        let res = self.app.handle(Cmd::Shutdown).await.map(|_| ()).map_err(mpris_error);
+        if res.is_ok() {
+            self.app.request_shutdown();
+        }
+        res
     }
 
     #[zbus(property)]
@@ -284,12 +310,24 @@ impl PlayerIface {
     /// `track` — путь текущего трека: если клиент получил устаревший
     /// снимок, позицию применять нельзя (позиция другого трека).
     async fn set_position(&self, track: ObjectPath<'_>, position: i64) -> zbus::fdo::Result<()> {
-        let matches_current =
-            self.cache.with(|s| track == track_object_path(s.track.as_ref()));
-        if matches_current {
-            let position = u64::try_from(position.max(0)).unwrap_or(0);
-            self.cmd(Cmd::Seek { position: Duration::from_micros(position) })
-                .await?;
+        if position < 0 {
+            return Ok(());
+        }
+        let target = Duration::from_micros(position as u64);
+        let allowed = self.cache.with(|s| {
+            let Some(cur) = s.track.as_ref() else { return false };
+            if track != track_object_path(Some(cur)) {
+                return false;
+            }
+            if let Some(len) = s.duration.or(cur.duration) {
+                if target > len {
+                    return false;
+                }
+            }
+            true
+        });
+        if allowed {
+            self.cmd(Cmd::Seek { position: target }).await?;
         }
         Ok(())
     }
@@ -342,12 +380,20 @@ impl PlayerIface {
     /// noctalia показывает и выставляет громкость неверно.
     #[zbus(property)]
     async fn set_volume(&self, value: f64) -> zbus::fdo::Result<()> {
-        let volume = volume_from_mpris(value);
-        // Кэш обновляем сразу: иначе между set и приходом StateChanged
-        // геттер вернул бы старое значение, и клиент решит, что set не
-        // сработал.
-        self.cache.state.write().expect("кэш состояния отравлен").volume = volume;
-        self.cmd(Cmd::SetVolume { volume }).await
+        let Some(volume) = volume_from_mpris(value) else {
+            return Ok(());
+        };
+        let prev = {
+            let mut s = self.cache.state.write().unwrap_or_else(|e| e.into_inner());
+            let prev = s.volume;
+            s.volume = volume;
+            prev
+        };
+        if let Err(err) = self.cmd(Cmd::SetVolume { volume }).await {
+            self.cache.state.write().unwrap_or_else(|e| e.into_inner()).volume = prev;
+            return Err(err);
+        }
+        Ok(())
     }
 
     #[zbus(property)]
@@ -514,9 +560,8 @@ pub async fn run(app: Arc<App>) -> anyhow::Result<()> {
         let mut needs_notify = false;
         let mut track_changed = false;
         let mut last_state: Option<PlayerState> = None;
+        let mut latest_pos: Option<(Duration, Option<Duration>)> = None;
         let mut burst: Vec<Event> = vec![event];
-        // Выгребаем всё, что уже лежит в приёмнике: это не ожидание
-        // новых событий, а осушение уже накопленной пачки.
         while let Ok(event) = rx.try_recv() {
             burst.push(event);
         }
@@ -525,27 +570,18 @@ pub async fn run(app: Arc<App>) -> anyhow::Result<()> {
                 Event::TrackChanged { .. } => {
                     track_changed = true;
                     needs_notify = true;
-                    // Частный снимок StateChanged мог прийти до смены
-                    // трека; надёжнее пересобрать всё из плеера.
                     last_state = None;
+                    latest_pos = None;
                 }
                 Event::StateChanged { state } => {
                     needs_notify = true;
                     last_state = Some(state);
+                    latest_pos = None;
                 }
-                // Частое событие: только в кэш для геттера `Position`.
-                // Сигналом не рассылаем — по спецификации `Position`
-                // без уведомлений, клиенты опрашивают сами.
                 Event::Position { position, duration } => {
-                    let mut state = cache.snapshot();
-                    state.position = Some(position);
-                    if duration.is_some() {
-                        state.duration = duration;
-                    }
-                    cache.store(state);
+                    cache.update_position(position, duration);
+                    latest_pos = Some((position, duration));
                 }
-                // Прогресс кэша, авторизация и правки плейлистов в MPRIS
-                // не видны: список плейлистов — не часть MPRIS-модели.
                 Event::QueueChanged { .. }
                 | Event::CacheProgress { .. }
                 | Event::AuthChanged { .. }
@@ -556,18 +592,25 @@ pub async fn run(app: Arc<App>) -> anyhow::Result<()> {
 
         if needs_notify {
             if track_changed || last_state.is_none() {
-                // Трек сменился внутри плеера; снимок надёжнее частного
-                // события: включает и позицию, и длину нового трека.
                 cache.store(app.player().state().await);
-            } else if let Some(state) = last_state {
+            } else if let Some(mut state) = last_state {
+                // Не перезаписываем более свежий Position старым снимком из той же пачки.
+                if let Some((pos, dur)) = latest_pos {
+                    state.position = Some(pos);
+                    if dur.is_some() {
+                        state.duration = dur;
+                    }
+                }
                 cache.store(state);
             }
-            notify_state_changed(&player_ref).await?;
+            if let Err(err) = notify_state_changed(&player_ref).await {
+                warn!(%err, "MPRIS PropertiesChanged не отправился");
+            }
             if track_changed {
-                // Seeked с новой позицией — прогрессбар не продолжает
-                // бежать от старого трека.
                 let position = cache.with(|s| s.position.map_or(0, length_micros));
-                PlayerIface::seeked(player_ref.signal_emitter(), position).await?;
+                if let Err(err) = PlayerIface::seeked(player_ref.signal_emitter(), position).await {
+                    warn!(%err, "MPRIS Seeked не отправился");
+                }
             }
         }
     }
@@ -627,12 +670,14 @@ mod tests {
         assert_eq!(volume_to_mpris(0.0), 0.0);
         assert_eq!(volume_to_mpris(100.0), 1.0);
         assert_eq!(volume_to_mpris(37.0), 0.37);
-        assert_eq!(volume_from_mpris(0.0), 0.0);
-        assert_eq!(volume_from_mpris(1.0), 100.0);
-        assert_eq!(volume_from_mpris(0.37), 37.0);
-        // Клиенты могут прислать за границами диапазона.
-        assert_eq!(volume_from_mpris(1.5), 100.0);
-        assert_eq!(volume_from_mpris(-0.5), 0.0);
+        assert_eq!(volume_from_mpris(0.0), Some(0.0));
+        assert_eq!(volume_from_mpris(1.0), Some(100.0));
+        assert_eq!(volume_from_mpris(0.37), Some(37.0));
+        // Клиенты могут прислать за границами диапазона; NaN/Inf отвергаются.
+        assert_eq!(volume_from_mpris(1.5), Some(100.0));
+        assert_eq!(volume_from_mpris(-0.5), Some(0.0));
+        assert_eq!(volume_from_mpris(f64::NAN), None);
+        assert_eq!(volume_from_mpris(f64::INFINITY), None);
         assert_eq!(volume_to_mpris(250.0), 1.0);
     }
 

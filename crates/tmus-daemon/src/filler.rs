@@ -67,8 +67,12 @@ pub async fn run_cache_filler(app: Arc<App>) {
                 .with_queue(|q| q.peek_ahead(PREFETCH_DEPTH).into_iter().map(|t| t.id).collect::<Vec<_>>())
                 .await;
             let mut wanted: Vec<TrackId> = Vec::with_capacity(1 + ahead.len());
-            wanted.extend(current);
-            wanted.extend(ahead);
+            let mut seen = std::collections::HashSet::new();
+            for id in current.into_iter().chain(ahead) {
+                if seen.insert(id.clone()) {
+                    wanted.push(id);
+                }
+            }
             wanted
         };
 
@@ -93,7 +97,7 @@ pub async fn run_cache_filler(app: Arc<App>) {
             if retries.get(&id).is_some_and(|s| s.unplayable) {
                 continue;
             }
-            if let Err(err) = fetch_into_cache(&app, &id).await {
+            if let Err(err) = fetch_into_cache(&app, &id, true).await {
                 // `Unplayable` — терминальный исход этого трека:
                 // записываем раз, логируем и идём к следующему
                 // кандидату через обычный поток филлера; бэкофф не
@@ -118,7 +122,8 @@ pub async fn run_cache_filler(app: Arc<App>) {
                     tracing::debug!(track = %id, attempts = state.failures, retry_in = ?delay, %err, "докачка не удалась, жду бэкофф");
                 }
             } else {
-                retries.entry(id.clone()).or_default().record_success();
+                // Успех или отмена: убираем запись, чтобы retries не росла без границ.
+                retries.remove(&id);
             }
         }
 
@@ -142,6 +147,63 @@ const RELEVANCE_INTERVAL: Duration = Duration::from_secs(1);
 /// завершающий кадр — он обязан уйти всегда, иначе потребитель не увидит 100%.
 fn should_emit(last: Instant, now: Instant, done: bool) -> bool {
     done || now.duration_since(last) >= PROGRESS_INTERVAL
+}
+
+/// Максимальный размер одного скачиваемого аудиотрека (512 МиБ) — защита от
+/// переполнения диска бесконечным стримом или аномальным ответом.
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Глобальное множество треков, скачиваемых прямо сейчас (координация
+/// между `run_cache_filler` и `warm`, чтобы не писать в один `.part`).
+static ACTIVE_DOWNLOADS: LazyLock<std::sync::Mutex<std::collections::HashSet<TrackId>>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+static PART_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct ActiveDownloadGuard(TrackId);
+impl Drop for ActiveDownloadGuard {
+    fn drop(&mut self) {
+        ACTIVE_DOWNLOADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+struct TempPart {
+    path: std::path::PathBuf,
+    armed: bool,
+}
+impl TempPart {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for TempPart {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn validate_remote_url(url: &str) -> anyhow::Result<()> {
+    let parsed = reqwest::Url::parse(url)?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "недопустимая схема URL для загрузки: {}",
+        parsed.scheme()
+    );
+    Ok(())
+}
+
+fn sanitize_user_agent(ua: &str) -> String {
+    ua.chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect()
 }
 
 /// Актуален ли трек для докачки: текущий или в окне префетча.
@@ -272,41 +334,59 @@ mod relevance_tests {
 
 /// Скачать трек в офлайн-кэш через тот же резолв, что и воспроизведение.
 ///
-/// URL не кэшируется никогда: у googlevideo он живёт около шести часов
-/// (`expire=`). Кэшируется файл.
-async fn fetch_into_cache(app: &Arc<App>, id: &TrackId) -> anyhow::Result<()> {
-    // Семафор резолвов один на процесс: параллельные yt-dlp не имеют
-    // смысла (0.9 CPU-с и 335 МБ на процесс), а филлер без него обгонял
-    // плеер и запускал второй yt-dlp параллельно. Пока ждём очередь,
-    // трек мог выпасть из окна префетча — поэтому ждём с периодической
-    // проверкой актуальности: устаревшее место в очереди освобождаем,
-    // а не держим.
-    // Гейт вынесен за цикл: `acquire()` держит ссылку на семафор, и
-    // временный `Arc` из геттера внутри `select!` жил бы только до конца
-    // итерации.
+/// `check_relevance = true` для фонового филлера (отменяет, если трек выпал
+/// из окна префетча); `false` для явного `warm()` (докачивает плейлист
+/// целиком, даже если трек не играет).
+async fn fetch_into_cache(
+    app: &Arc<App>,
+    id: &TrackId,
+    check_relevance: bool,
+) -> anyhow::Result<()> {
+    // Предотвращаем одновременную загрузку одного и того же трека из
+    // филлера и параллельного `warm()`.
+    {
+        let mut active = ACTIVE_DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        if !active.insert(id.clone()) {
+            tracing::debug!(track = %id, "трек уже скачивается в другой задаче, пропускаю");
+            return Ok(());
+        }
+    }
+    let _active_guard = ActiveDownloadGuard(id.clone());
+
     let gate = app.resolve_gate();
     let permit = loop {
-        tokio::select! {
-            biased;
-            permit = gate.acquire() =>
-                break permit.expect("семафор резолвов живёт столько же, сколько демон"),
-            _ = tokio::time::sleep(RELEVANCE_INTERVAL) => {
-                let (current, ahead) = relevance_snapshot(app).await;
-                if !still_wanted(id, current.as_ref(), &ahead) {
-                    tracing::debug!("докачка отменена в очереди резолвов: трек вне окна префетча");
-                    return Ok(());
+        if check_relevance {
+            tokio::select! {
+                biased;
+                permit = gate.acquire() =>
+                    break permit.expect("семафор резолвов живёт столько же, сколько демон"),
+                _ = tokio::time::sleep(RELEVANCE_INTERVAL) => {
+                    let (current, ahead) = relevance_snapshot(app).await;
+                    if !still_wanted(id, current.as_ref(), &ahead) {
+                        tracing::debug!("докачка отменена в очереди резолвов: трек вне окна префетча");
+                        return Ok(());
+                    }
                 }
             }
+        } else {
+            break gate
+                .acquire()
+                .await
+                .expect("семафор резолвов живёт столько же, сколько демон");
         }
     };
-    let _permit = permit;
 
     let resolver = app.registry.resolver_for(id)?;
     let source = resolver.resolve(id).await?;
+    // Освобождаем семафор СРАЗУ после резолва: HTTP-скачивание и до 120с
+    // ffmpeg HLS-сборки не должны блокировать переключение треков плеером!
+    drop(permit);
+
     let tmus_core::model::StreamSource::Remote { url, user_agent, expires_at } = &source else {
         // Уже локальный — значит кэш опередил нас, докачивать нечего.
         return Ok(());
     };
+    validate_remote_url(url)?;
     if source.is_expired(SystemTime::now()) {
         anyhow::bail!("резолв истёк до начала загрузки");
     }
@@ -317,13 +397,17 @@ async fn fetch_into_cache(app: &Arc<App>, id: &TrackId) -> anyhow::Result<()> {
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    // Пишем в соседний файл и переименовываем: оборванная загрузка не
-    // должна попасть в кэш как готовый трек — она игралась бы обрезанной.
-    let partial = target.with_extension(format!("{ext}.part"));
+    // Уникальное имя .part + RAII-удаление на любых ошибках/отменах.
+    let seq = PART_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let partial_path = target.with_extension(format!("{ext}.{}.{seq}.part", std::process::id()));
+    let mut temp_part = TempPart::new(partial_path.clone());
     let (mut response, expected, ranged) = open_download(url, user_agent.as_deref()).await?;
-    let mut file = tokio::fs::File::create(&partial).await?;
+    if expected.is_some_and(|total| total > MAX_DOWNLOAD_BYTES) {
+        anyhow::bail!("размер трека превышает лимит кэширования");
+    }
+    let mut file = tokio::fs::File::create(&partial_path).await?;
     let mut written: u64 = 0;
-    let mut last_emit = Instant::now() - PROGRESS_INTERVAL;
+    let mut last_emit: Option<Instant> = None;
     let mut last_relevance = Instant::now();
     loop {
         // Чанков в текущем ответе (range-режим — один HTTP-запрос на
@@ -331,24 +415,20 @@ async fn fetch_into_cache(app: &Arc<App>, id: &TrackId) -> anyhow::Result<()> {
         let mut served: u64 = 0;
         while let Some(chunk) = response.chunk().await? {
             use tokio::io::AsyncWriteExt as _;
+            written = written.saturating_add(chunk.len() as u64);
+            if written > MAX_DOWNLOAD_BYTES {
+                anyhow::bail!("скачивание превысило лимит {MAX_DOWNLOAD_BYTES} байт");
+            }
             file.write_all(&chunk).await?;
-            written += chunk.len() as u64;
             served += chunk.len() as u64;
 
             let now = Instant::now();
-            if should_emit(last_emit, now, false) {
-                last_emit = now;
+            if last_emit.is_none_or(|last| should_emit(last, now, false)) {
+                last_emit = Some(now);
                 app.emit(Event::CacheProgress { track: id.clone(), bytes: written, total: expected });
             }
 
-            // Человек ушёл с трека — докачивать до конца бессмысленно: это лишние
-            // трафик, диск и CPU на события. Проверяем актуальность не чаще раза
-            // в секунду, чтобы не дёргать state()/with_queue на каждом chunk'е.
-            // Глубина сверки совпадает с глубиной префетча: сверка только с
-            // текущим и следующим отменяла треки на +2/+3 сразу после первого
-            // RELEVANCE_INTERVAL, а рестарт тика качал их заново — по yt-dlp
-            // (~0.9 CPU-с, пик 335 МБ) и трафику на каждый круг.
-            if now.duration_since(last_relevance) >= RELEVANCE_INTERVAL {
+            if check_relevance && now.duration_since(last_relevance) >= RELEVANCE_INTERVAL {
                 last_relevance = now;
                 let wanted = {
                     let (current, ahead) = relevance_snapshot(app).await;
@@ -356,9 +436,6 @@ async fn fetch_into_cache(app: &Arc<App>, id: &TrackId) -> anyhow::Result<()> {
                 };
                 if !wanted {
                     drop(file);
-                    if let Err(err) = tokio::fs::remove_file(&partial).await {
-                        tracing::debug!(%err, "не удалось удалить .part отменённой докачки");
-                    }
                     tracing::debug!("докачка отменена: трек вне окна префетча");
                     return Ok(());
                 }
@@ -375,20 +452,17 @@ async fn fetch_into_cache(app: &Arc<App>, id: &TrackId) -> anyhow::Result<()> {
         if expected.is_none() && served < RANGE_CHUNK {
             break;
         }
-        response = range_chunk(url, user_agent.as_deref(), written, expected).await?;
+        match range_chunk(url, user_agent.as_deref(), written, expected).await {
+            Ok(Some(next_resp)) => response = next_resp,
+            Ok(None) => break,
+            Err(err) => return Err(err),
+        }
     }
     use tokio::io::AsyncWriteExt as _;
 
-    // Размер — единственная дешёвая проверка целостности: googlevideo
-    // даёт clen в query, и обрезанный/подменённый ответ обязан не
-    // совпасть. Без clen верим Content-Length; нет ни того, ни другого —
-    // проверить нечем, принимаем как есть (кэш-плеер об ошибке скажет сам).
     if let Some(total) = expected {
         if written != total {
             drop(file);
-            if let Err(err) = tokio::fs::remove_file(&partial).await {
-                tracing::debug!(%err, "не удалось удалить .part несовпавшего размера");
-            }
             anyhow::bail!("размер не совпал: скачано {written} из {total}");
         }
     }
@@ -396,8 +470,8 @@ async fn fetch_into_cache(app: &Arc<App>, id: &TrackId) -> anyhow::Result<()> {
     drop(file);
     // HLS — это список сегментов, не файл трека. Собираем аудио без
     // перекодирования до публикации; отмена и таймаут не регистрируют .part.
-    let prepared = {
-        let prepare = prepare_cached_audio(&partial, url, user_agent.as_deref());
+    let prepared = if check_relevance {
+        let prepare = prepare_cached_audio(&partial_path, url, user_agent.as_deref());
         tokio::pin!(prepare);
         loop {
             tokio::select! {
@@ -410,18 +484,23 @@ async fn fetch_into_cache(app: &Arc<App>, id: &TrackId) -> anyhow::Result<()> {
                 }
             }
         }
+    } else {
+        prepare_cached_audio(&partial_path, url, user_agent.as_deref())
+            .await
+            .map(Some)
     };
     let (ext, written) = match prepared {
         Ok(Some(audio)) => audio,
-        result => {
-            let _ = tokio::fs::remove_file(&partial).await;
-            return result.map(|_| ());
-        }
+        result => return result.map(|_| ()),
     };
     let target = target.with_extension(ext);
-    tokio::fs::rename(&partial, &target).await?;
+    tokio::fs::rename(&partial_path, &target).await?;
+    temp_part.disarm();
 
-    app.with_cache(|c| c.register_audio(id, &target, ext))?;
+    if let Err(err) = app.with_cache(|c| c.register_audio(id, &target, ext)) {
+        let _ = tokio::fs::remove_file(&target).await;
+        return Err(err.into());
+    }
     app.emit(Event::CacheProgress { track: id.clone(), bytes: written, total: Some(written) });
     let _ = expires_at;
     Ok(())
@@ -432,18 +511,37 @@ async fn prepare_cached_audio(
     url: &str,
     user_agent: Option<&str>,
 ) -> anyhow::Result<(&'static str, u64)> {
-    if !tmus_core::cache::is_audio_manifest(partial)? {
+    let check_path = partial.to_path_buf();
+    let is_manifest = tokio::task::spawn_blocking(move || {
+        tmus_core::cache::is_audio_manifest(&check_path)
+    })
+    .await??;
+    if !is_manifest {
         return Ok(("webm", tokio::fs::metadata(partial).await?.len()));
     }
+    validate_remote_url(url)?;
     let mut command = tokio::process::Command::new("ffmpeg");
-    command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-        "-rw_timeout", "10000000"]);
+    command.args([
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-protocol_whitelist",
+        "http,https,tls,tcp,crypto",
+        "-rw_timeout",
+        "10000000",
+    ]);
     if let Some(ua) = user_agent {
-        command.args(["-user_agent", ua]);
+        let clean = sanitize_user_agent(ua);
+        if !clean.is_empty() {
+            command.args(["-user_agent", &clean]);
+        }
     }
     // Matroska допускает AAC, MP3 и Opus; WebM не допускает AAC.
     // ffmpeg читает исходный URL, чтобы относительные ссылки HLS работали.
-    command.args(["-i", url, "-map", "0:a:0", "-vn", "-c:a", "copy", "-f", "matroska"])
+    command
+        .args(["-i", url, "-map", "0:a:0", "-vn", "-c:a", "copy", "-f", "matroska"])
         .arg(partial)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -461,6 +559,7 @@ async fn prepare_cached_audio(
     anyhow::ensure!(status.success(), "ffmpeg не смог скачать HLS: {status}");
     let bytes = tokio::fs::metadata(partial).await?.len();
     anyhow::ensure!(bytes > 0, "пустое аудио после загрузки HLS");
+    anyhow::ensure!(bytes <= MAX_DOWNLOAD_BYTES, "HLS-файл превышает лимит кэширования");
     Ok(("mka", bytes))
 }
 
@@ -613,6 +712,19 @@ const RANGE_CHUNK: u64 = 1024 * 1024;
 /// размер — clen из URL, иначе Content-Length; в range-режиме — clen
 /// (если параметра нет, качаем последовательно до короткого чанка и
 /// ожидаемого размера нет).
+fn content_range_total(response: &reqwest::Response) -> Option<u64> {
+    let header = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    let (_, total) = header.rsplit_once('/')?;
+    if total == "*" {
+        return None;
+    }
+    total.parse().ok()
+}
+
 async fn open_download(
     url: &str,
     user_agent: Option<&str>,
@@ -620,24 +732,20 @@ async fn open_download(
     let clen = clen_from_url(url);
     let response = send_get(url, user_agent, None).await?;
     let status = response.status();
-    if !status.is_client_error() {
+    if status != reqwest::StatusCode::FORBIDDEN {
         let response = response.error_for_status()?;
         let expected = clen.or(response.content_length());
         return Ok((response, expected, false));
     }
-    // 4xx: пробуем range-режим. Диапазоны считаем от clen, если он есть;
-    // иначе идём последовательно до короткого чанка — ожидаемый размер
-    // тогда определят уже по факту скачивания.
-    tracing::debug!(%status, "обычный GET отклонён, переключаюсь на range-режим");
+    // 403 (googlevideo WEB_REMIX): переключаемся на range-режим 1 MiB.
+    tracing::debug!(%status, "обычный GET отклонён 403, переключаюсь на range-режим");
     let response = send_get(url, user_agent, Some(0..RANGE_CHUNK - 1)).await?;
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-        // Сервер ответил на Range полным 200 — тело тоже валидно, качаем
-        // его целиком, как plain.
         let expected = clen.or(response.content_length());
         return Ok((response.error_for_status()?, expected, false));
     }
-    let ranged = true;
-    Ok((response, clen, ranged))
+    let total = clen.or_else(|| content_range_total(&response));
+    Ok((response, total, true))
 }
 
 /// GET с единственным заголовком UA (см. [`HTTP_CLIENT`]) плюс
@@ -649,7 +757,10 @@ async fn send_get(
 ) -> anyhow::Result<reqwest::Response> {
     let mut request = HTTP_CLIENT.get(url);
     if let Some(ua) = user_agent {
-        request = request.header(reqwest::header::USER_AGENT, ua);
+        let clean = sanitize_user_agent(ua);
+        if !clean.is_empty() {
+            request = request.header(reqwest::header::USER_AGENT, clean);
+        }
     }
     if let Some(range) = range {
         request = request.header(reqwest::header::RANGE, format!("bytes={}-{}", range.start, range.end));
@@ -659,26 +770,28 @@ async fn send_get(
 }
 
 /// Следующий range-ответ: 1 MiB с `start` (или до конца файла).
+/// `Ok(None)` при `416 Range Not Satisfiable` без известного `expected` (точный EOF).
 async fn range_chunk(
     url: &str,
     user_agent: Option<&str>,
     start: u64,
     expected: Option<u64>,
-) -> anyhow::Result<reqwest::Response> {
+) -> anyhow::Result<Option<reqwest::Response>> {
     let end = match expected {
-        Some(total) => (start + RANGE_CHUNK).saturating_sub(1).min(total - 1),
-        None => start + RANGE_CHUNK - 1,
+        Some(0) => return Ok(None),
+        Some(total) => start
+            .saturating_add(RANGE_CHUNK)
+            .saturating_sub(1)
+            .min(total - 1),
+        None => start.saturating_add(RANGE_CHUNK).saturating_sub(1),
     };
-    send_get(url, user_agent, Some(start..end)).await?.error_for_status().map_err(Into::into)
+    let response = send_get(url, user_agent, Some(start..end)).await?;
+    if expected.is_none() && response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        return Ok(None);
+    }
+    Ok(Some(response.error_for_status()?))
 }
 
-/// Фоновый прогрев кэша: докачать список треков, пропуская готовое.
-/// Прогресс виден потоком `CacheProgress` (как у фоновой докачки).
-///
-/// Ошибка одного трека (сеть, возраст, выпиленное видео) не останавливает
-/// прогрев: warn и дальше — заказчик греет плейлист целиком, а не один
-/// конкретный трек. Дедуп с сохранением порядка: плейлисты бывают с
-/// повторами, качать один трек дважды незачем.
 pub async fn warm(app: Arc<App>, tracks: Vec<TrackId>) -> anyhow::Result<()> {
     let mut seen = std::collections::HashSet::new();
     let tracks: Vec<TrackId> = tracks
@@ -696,7 +809,8 @@ pub async fn warm(app: Arc<App>, tracks: Vec<TrackId>) -> anyhow::Result<()> {
                 continue;
             }
         }
-        match fetch_into_cache(&app, id).await {
+        // Для явного прогрева отключаем отмену по 3-трековому окну плеера.
+        match fetch_into_cache(&app, id, false).await {
             Ok(()) => done += 1,
             Err(err) => tracing::warn!(track = %id, %err, "прогрев трека не удался"),
         }

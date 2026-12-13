@@ -136,6 +136,8 @@ impl Account for SoundCloud {
                     provider: self.id,
                     reason: error.to_string(),
                 })?;
+        // Сбрасываем кэш uid: пользователь мог перелогиниться в другой аккаунт.
+        self.api.clear_uid();
         if matches!(reloaded, AuthStatus::Missing { .. }) {
             return Ok(reloaded);
         }
@@ -184,20 +186,22 @@ impl Catalog for SoundCloud {
     }
 
     async fn playlist_tracks(&self, playlist: &PlaylistId) -> Result<Vec<Track>> {
-        // Дочитываем целиком через тот же курсор, что и страница:
-        // плейлист SoundCloud может быть длиннее одной порции.
+        // Дочитываем целиком с защитой от зацикливания курсора.
         let mut all = Vec::new();
-        let mut cursor = None;
-        loop {
+        let mut cursor: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
+        const MAX_PLAYLIST_PAGES: usize = 50;
+        for _ in 0..MAX_PLAYLIST_PAGES {
             let page = self
                 .playlist_tracks_page(playlist, cursor.as_deref())
                 .await?;
             all.extend(page.tracks);
             match page.next {
-                Some(next) => cursor = Some(next),
-                None => return Ok(all),
+                Some(next) if seen.insert(next.clone()) => cursor = Some(next),
+                _ => return Ok(all),
             }
         }
+        Ok(all)
     }
 
     /// Страница треков плейлиста. Первая (`cursor: None`) идёт через
@@ -361,12 +365,40 @@ impl Resolver for SoundCloud {
         if track.provider != self.id {
             return Err(ProviderError::NoSuchTrack(track.clone()));
         }
-        // `TrackId` — только числовой id, а yt-dlp нужен URL. Замерено
-        // живым прогоном 21.09.2026: yt-dlp резолвит api-URL трека в
-        // m4a 160k, страница не обязательна.
+        api::validate_sc_id(&track.id)?;
+
+        // Сначала пробуем прямой api-v2 progressive-стрим (~150мс, без Python yt-dlp).
+        match self.api.resolve_progressive_stream(&track.id).await {
+            Ok(Some((url, expires_at))) => {
+                tracing::info!(
+                    provider = "soundcloud",
+                    track_id = %track.id,
+                    "поток резолвлен напрямую через api-v2"
+                );
+                return Ok(StreamSource::Remote {
+                    url,
+                    user_agent: None,
+                    expires_at,
+                });
+            }
+            Ok(None) => {
+                tracing::debug!(
+                    provider = "soundcloud",
+                    track_id = %track.id,
+                    "progressive transcoding отсутствует, фолбэк на yt-dlp"
+                );
+            }
+            Err(err) => {
+                tracing::debug!(
+                    provider = "soundcloud",
+                    track_id = %track.id,
+                    %err,
+                    "прямой резолв SoundCloud не удался, фолбэк на yt-dlp"
+                );
+            }
+        }
+
         let page_url = format!("https://api.soundcloud.com/tracks/{}", track.id);
-        // extractor_args пустой: пин клиента нужен только YouTube,
-        // у SoundCloud дефолтный экстрактор yt-dlp стабилен.
         let media = self
             .yt_dlp
             .media(&YtDlpRequest {
@@ -383,13 +415,7 @@ impl Resolver for SoundCloud {
             ext = %media.ext,
             "поток резолвлен через yt-dlp"
         );
-        Ok(StreamSource::Remote {
-            url: media.url,
-            // Единственный заголовок, который разрешено передавать в
-            // mpv, — тот же, каким ссылку выпрашивали.
-            user_agent: media.user_agent,
-            expires_at: media.expires_at,
-        })
+        Ok(YtDlp::to_stream_source(media))
     }
 }
 
@@ -412,12 +438,7 @@ impl Provider for SoundCloud {
 /// Альбом выражается плейлистом (в модели нет типа «альбом»), поэтому
 /// `Albums` и `Playlists` проверяются одинаково — разделяет их сервис.
 fn matches_kind(result: &SearchResult, kind: SearchKind) -> bool {
-    matches!(
-        (kind, result),
-        (SearchKind::Tracks, SearchResult::Track(_))
-            | (SearchKind::Artists, SearchResult::Artist { .. })
-            | (SearchKind::Albums | SearchKind::Playlists, SearchResult::Playlist(_))
-    )
+    kind.matches_result(result)
 }
 
 #[cfg(test)]

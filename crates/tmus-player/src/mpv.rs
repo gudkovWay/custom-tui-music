@@ -73,6 +73,11 @@ pub enum MpvError {
 /// Аргументы запуска mpv. Отдельная функция — её тестироват без сети и
 /// без реального процесса.
 pub fn mpv_args(socket: &Path, volume: f64) -> Vec<String> {
+    let volume = if volume.is_finite() {
+        volume.clamp(0.0, 100.0)
+    } else {
+        70.0
+    };
     vec![
         // idle: mpv не выходит после stop, супервизор не перезапускает
         // его на каждой паузе.
@@ -107,7 +112,19 @@ pub fn header_option(source: &StreamSource) -> Option<Vec<String>> {
         StreamSource::Remote {
             user_agent: Some(ua),
             ..
-        } => Some(vec![format!("User-Agent: {ua}")]),
+        } => {
+            // Защита от CRLF-инъекции и разбиения опции mpv по запятым.
+            let clean: String = ua
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '\0' | ','))
+                .collect();
+            let clean = clean.trim();
+            if clean.is_empty() {
+                None
+            } else {
+                Some(vec![format!("User-Agent: {clean}")])
+            }
+        }
         StreamSource::Remote { user_agent: None, .. } => None,
     }
 }
@@ -285,9 +302,8 @@ impl Mpv {
         paths: &Paths,
         volume: f64,
     ) -> Result<(Self, mpsc::Receiver<MpvEvent>), MpvError> {
-        let (events_tx, events_rx) = mpsc::channel(64);
+        let (events_tx, events_rx) = mpsc::channel(256);
         let (conn_tx, conn_rx) = mpsc::channel(64);
-        tokio::spawn(writer_task(conn_rx));
 
         let (child, stream) = spawn_mpv(&binary, paths, volume).await?;
         let inner = Arc::new(Inner {
@@ -300,12 +316,13 @@ impl Mpv {
                 child.id().map_or(0, |id| id as i32),
             ),
         });
+        tokio::spawn(writer_task(conn_rx, Arc::downgrade(&inner)));
         let (read, write) = stream.into_split();
         conn_tx
             .send(ConnMsg::SetWriteHalf(write))
             .await
             .map_err(|_| MpvError::Closed)?;
-        spawn_reader(read, inner.clone());
+        spawn_reader(read, Arc::downgrade(&inner));
 
         tokio::spawn(supervise(
             child,
@@ -314,7 +331,7 @@ impl Mpv {
             volume,
             conn_tx,
             events_tx,
-            inner.clone(),
+            Arc::downgrade(&inner),
             Instant::now(),
         ));
         Ok((Self { inner }, events_rx))
@@ -379,11 +396,12 @@ impl Mpv {
     }
 
     /// Загрузить источник. Для удалённых URL сначала выставляется
-    /// единственный заголовок User-Agent (см. `header_option`).
+    /// единственный заголовок User-Agent (см. `header_option`); при
+    /// переходе на локальный файл или источник без UA свойство очищается,
+    /// чтобы не протекал заголовок прошлого провайдера.
     pub async fn load(&self, source: &StreamSource) -> Result<(), MpvError> {
-        if let Some(headers) = header_option(source) {
-            self.set_property("http-header-fields", json!(headers)).await?;
-        }
+        let headers = header_option(source).unwrap_or_default();
+        self.set_property("http-header-fields", json!(headers)).await?;
         let target = match source {
             StreamSource::Local(path) => path.display().to_string(),
             StreamSource::Remote { url, .. } => url.clone(),
@@ -410,7 +428,11 @@ impl Mpv {
     }
 
     pub async fn set_volume(&self, volume: f64) -> Result<(), MpvError> {
-        self.set_property("volume", json!(volume)).await
+        if !volume.is_finite() {
+            return Err(MpvError::Command("недопустимое значение громкости".into()));
+        }
+        self.set_property("volume", json!(volume.clamp(0.0, 100.0)))
+            .await
     }
 
     /// Применить цепочку аудиофильтров (`af`). Эквалайзер приходит
@@ -455,18 +477,23 @@ impl Mpv {
         self.inner.pending.lock().await.insert(id, tx);
 
         let line = json!({ "command": command, "request_id": id }).to_string();
-        self.inner
-            .conn
-            .send(ConnMsg::Line(line))
-            .await
-            .map_err(|_| MpvError::Closed)?;
+        if self.inner.conn.send(ConnMsg::Line(line)).await.is_err() {
+            self.inner.pending.lock().await.remove(&id);
+            return Err(MpvError::Closed);
+        }
 
         match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
             Ok(Ok(result)) => result,
             // Отправитель выброшен: reader умер и разослал ошибки, либо
             // запись в мёртвый сокет не удалась.
-            Ok(Err(_)) => Err(MpvError::Closed),
-            Err(_) => Err(MpvError::Ipc("mpv не ответил за 5 с".into())),
+            Ok(Err(_)) => {
+                self.inner.pending.lock().await.remove(&id);
+                Err(MpvError::Closed)
+            }
+            Err(_) => {
+                self.inner.pending.lock().await.remove(&id);
+                Err(MpvError::Ipc("mpv не ответил за 5 с".into()))
+            }
         }
     }
 }
@@ -509,19 +536,27 @@ impl Inner {
     }
 }
 
-async fn writer_task(mut rx: mpsc::Receiver<ConnMsg>) {
+async fn writer_task(mut rx: mpsc::Receiver<ConnMsg>, inner: std::sync::Weak<Inner>) {
     let mut out: Option<tokio::net::unix::OwnedWriteHalf> = None;
     while let Some(msg) = rx.recv().await {
         match msg {
             ConnMsg::SetWriteHalf(half) => out = Some(half),
             ConnMsg::Line(line) => {
-                let Some(half) = out.as_mut() else { continue };
+                let Some(half) = out.as_mut() else {
+                    if let Some(inner) = inner.upgrade() {
+                        inner.fail_pending().await;
+                    }
+                    continue;
+                };
                 if half.write_all(line.as_bytes()).await.is_err()
                     || half.write_all(b"\n").await.is_err()
                 {
-                    // Сокет умер: обнуляем, следующие команды вернут
-                    // Closed через упавшего отправителя.
+                    // Сокет умер: обнуляем и сразу будим ждущих, чтобы
+                    // не висеть до 5-секундного таймаута.
                     out = None;
+                    if let Some(inner) = inner.upgrade() {
+                        inner.fail_pending().await;
+                    }
                 }
             }
             ConnMsg::LineAcked(line, ack) => {
@@ -543,33 +578,46 @@ async fn writer_task(mut rx: mpsc::Receiver<ConnMsg>) {
 
 /// Цикл чтения одной генерации соединения. Отделяет ответы от событий
 /// по наличию `request_id` и умирает вместе с сокетом.
-fn spawn_reader(read: tokio::net::unix::OwnedReadHalf, inner: Arc<Inner>) -> JoinHandle<()> {
+///
+/// Держит `Weak<Inner>`, чтобы `Drop for Inner` реально срабатывал при
+/// потере последнего дескриптора `Mpv`. `Position` шлётся через `try_send`,
+/// чтобы заполненный канал событий никогда не блокировал доставку RPC-ответов.
+fn spawn_reader(read: tokio::net::unix::OwnedReadHalf, inner: std::sync::Weak<Inner>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut lines = BufReader::new(read).lines();
         loop {
             match lines.next_line().await {
-                Ok(Some(line)) => match parse_frame(&line) {
-                    Some(IpcFrame::Response { request_id, error, data }) => {
-                        let tx = inner.pending.lock().await.remove(&request_id);
-                        if let Some(tx) = tx {
-                            let _ = tx.send(if error == "success" {
-                                Ok(data)
-                            } else {
-                                Err(MpvError::Command(error))
-                            });
+                Ok(Some(line)) => {
+                    let Some(strong) = inner.upgrade() else { break };
+                    match parse_frame(&line) {
+                        Some(IpcFrame::Response { request_id, error, data }) => {
+                            let tx = strong.pending.lock().await.remove(&request_id);
+                            if let Some(tx) = tx {
+                                let _ = tx.send(if error == "success" {
+                                    Ok(data)
+                                } else {
+                                    Err(MpvError::Command(error))
+                                });
+                            }
                         }
-                    }
-                    Some(IpcFrame::Event { name, data }) => {
-                        if let Some(event) = map_event(&name, &data) {
-                            let _ = inner.events.send(event).await;
+                        Some(IpcFrame::Event { name, data }) => {
+                            if let Some(event) = map_event(&name, &data) {
+                                if matches!(event, MpvEvent::Position { .. }) {
+                                    let _ = strong.events.try_send(event);
+                                } else if strong.events.try_send(event).is_err() {
+                                    tracing::warn!(name = %name, "очередь событий mpv переполнена, событие пропущено");
+                                }
+                            }
                         }
+                        None => {}
                     }
-                    None => {}
-                },
+                }
                 Ok(None) | Err(_) => break,
             }
         }
-        inner.fail_pending().await;
+        if let Some(strong) = inner.upgrade() {
+            strong.fail_pending().await;
+        }
     })
 }
 
@@ -592,10 +640,20 @@ async fn spawn_mpv(
             MpvError::Ipc(format!("не удалось запустить {}: {e}", binary.display()))
         })?;
 
-    let stream = wait_for_socket(&socket).await.inspect_err(|_| {
-        // Если сокет так и не появился, процесс бесполезен.
-        let _ = child.start_kill();
-    })?;
+    let stream = match wait_for_socket(&socket).await {
+        Ok(stream) => stream,
+        Err(e) => {
+            // Если сокет так и не появился, процесс бесполезен; реапим, чтобы не оставить зомби.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(e);
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
+    }
     Ok((child, stream))
 }
 
@@ -612,6 +670,9 @@ async fn wait_for_socket(socket: &Path) -> Result<UnixStream, MpvError> {
     }
 }
 
+/// Минимальный аптайм, после которого серия рестартов считается завершённой.
+const HEALTHY_UPTIME: Duration = Duration::from_secs(10);
+
 /// Супервизор: следит за процессом и перезапускает его с ограничением
 /// частоты — не чаще раза в 2 с, не больше 5 попыток подряд. После
 /// исчерпания лимита выставляет событие и прекращает попытки.
@@ -622,35 +683,51 @@ async fn supervise(
     volume: f64,
     conn: mpsc::Sender<ConnMsg>,
     events: mpsc::Sender<MpvEvent>,
-    inner: Arc<Inner>,
+    inner: std::sync::Weak<Inner>,
     mut last_start: Instant,
 ) {
     let mut consecutive: u32 = 0;
     loop {
         let _ = child.wait().await;
+        let Some(strong) = inner.upgrade() else { return };
+        // Процесс уже реапнут — обнуляем pid, чтобы shutdown/Drop не ударили в переиспользованный PID.
+        strong.child_pid.store(0, std::sync::atomic::Ordering::SeqCst);
 
         // Гасимся — значит процесс ушёл по нашей команде, а не упал.
-        // Перезапуск здесь оставил бы mpv жить дольше демона.
-        if inner.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+        if strong.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        // Соединение предыдущей генерации уже мертво; reader сам разослал
-        // ошибки ждущим командам, но подстрахуемся.
-        inner.fail_pending().await;
+        strong.fail_pending().await;
 
+        if last_start.elapsed() >= HEALTHY_UPTIME {
+            consecutive = 0;
+        } else {
+            consecutive += 1;
+        }
         if consecutive >= MAX_CONSECUTIVE_RESTARTS {
             let _ = events.send(MpvEvent::GaveUp { attempts: consecutive }).await;
             return;
         }
 
         let since_start = last_start.elapsed();
+        drop(strong);
         if since_start < RESTART_COOLDOWN {
             tokio::time::sleep(RESTART_COOLDOWN - since_start).await;
         }
 
+        let Some(strong) = inner.upgrade() else { return };
+        if strong.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+
         match spawn_mpv(&binary, &paths, volume).await {
-            Ok((new_child, stream)) => {
-                inner.child_pid.store(
+            Ok((mut new_child, stream)) => {
+                if strong.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = new_child.kill().await;
+                    let _ = new_child.wait().await;
+                    return;
+                }
+                strong.child_pid.store(
                     new_child.id().map_or(0, |id| id as i32),
                     std::sync::atomic::Ordering::SeqCst,
                 );
@@ -660,12 +737,9 @@ async fn supervise(
                 if conn.send(ConnMsg::SetWriteHalf(write)).await.is_err() {
                     return;
                 }
-                spawn_reader(read, inner.clone());
-                consecutive = 0;
-                // Без переподписки рестартнувший mpv жив, но молчит по
-                // свойствам: регистрации observe_property умирают вместе
-                // с упавшим процессом.
-                let mpv = Mpv { inner: Arc::clone(&inner) };
+                spawn_reader(read, Arc::downgrade(&strong));
+                let mpv = Mpv { inner: Arc::clone(&strong) };
+                drop(strong);
                 if let Err(e) = mpv.observe().await {
                     tracing::warn!(%e, "observe после рестарта mpv не удался");
                 }

@@ -41,6 +41,7 @@ pub enum Response {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct CatalogSource {
     #[serde(default)]
     pub provider: Option<String>,
@@ -191,6 +192,30 @@ pub enum Cmd {
     PlaylistDelete { playlist: PlaylistId },
 
     Shutdown,
+}
+
+impl Cmd {
+    /// Разрешить неоднозначность пустого JSON-массива `[]` в untagged [`Payload`]:
+    /// при десериализации `[]` всегда попадает в первый массивный вариант
+    /// (`Payload::Results(vec![])`), но клиент знает, какую команду отправил.
+    #[must_use]
+    pub fn normalize_payload(&self, payload: Payload) -> Payload {
+        match (&self, payload) {
+            (Self::Library { .. }, Payload::Results(v)) if v.is_empty() => {
+                Payload::Playlists(Vec::new())
+            }
+            (Self::LibraryTracks { .. } | Self::Liked { .. }, Payload::Results(v))
+                if v.is_empty() =>
+            {
+                Payload::Tracks(Vec::new())
+            }
+            (Self::Ratings, Payload::Results(v)) if v.is_empty() => Payload::Ratings(Vec::new()),
+            (Self::Providers, Payload::Results(v)) if v.is_empty() => {
+                Payload::Providers(Vec::new())
+            }
+            (_, other) => other,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -839,5 +864,28 @@ mod tests {
             }
             other => panic!("зеркало очереди деградировало до {other:?}"),
         }
+    }
+
+    #[test]
+    fn playlists_payload_not_shadowed_by_tracks_and_empty_normalized() {
+        let playlists = Payload::Playlists(vec![crate::model::Playlist {
+            id: crate::model::PlaylistId::new(ProviderId::YTMUSIC, "PL1"),
+            title: "Mix".into(),
+            subtitle: None,
+            art_url: None,
+            track_count: Some(5),
+        }]);
+        match serde_json::from_str::<Payload>(&line(&playlists)).expect("parse playlists") {
+            Payload::Playlists(list) => {
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].title, "Mix");
+            }
+            other => panic!("Payload::Playlists деградировал до {other:?}"),
+        }
+
+        let empty_tracks: Payload = serde_json::from_str("[]").expect("parse empty vec");
+        let search_cmd = Cmd::Search { query: "test".into(), kind: crate::model::SearchKind::Tracks, provider: None };
+        assert!(matches!(search_cmd.normalize_payload(empty_tracks.clone()), Payload::Results(v) if v.is_empty()));
+        assert!(matches!(Cmd::Library { provider: None }.normalize_payload(empty_tracks), Payload::Playlists(v) if v.is_empty()));
     }
 }

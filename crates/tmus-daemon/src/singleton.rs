@@ -27,11 +27,14 @@ pub struct Singleton {
 /// шагами по 200 мс; так и не дождались — `Ok(None)`. Любая ошибка,
 /// кроме «занято», — `Err`.
 pub fn acquire(path: &Path, wait: Duration) -> io::Result<Option<Singleton>> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
 
     let deadline = Instant::now() + wait;
     loop {
@@ -43,6 +46,7 @@ pub fn acquire(path: &Path, wait: Duration) -> io::Result<Option<Singleton>> {
         }
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
+            Some(code) if code == libc::EINTR => continue,
             // EWOULDBLOCK == EAGAIN: замок держит другой процесс.
             Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => {
                 if Instant::now() >= deadline {

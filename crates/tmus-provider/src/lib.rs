@@ -146,8 +146,11 @@ pub trait Catalog: Send + Sync {
     async fn playlist_tracks_page(
         &self,
         playlist: &PlaylistId,
-        _cursor: Option<&str>,
+        cursor: Option<&str>,
     ) -> Result<TrackPage> {
+        if cursor.is_some() {
+            return Ok(TrackPage { tracks: Vec::new(), next: None });
+        }
         let tracks = self.playlist_tracks(playlist).await?;
         Ok(TrackPage { tracks, next: None })
     }
@@ -160,7 +163,10 @@ pub trait Catalog: Send + Sync {
     /// `Some(token)` — продолжение. Дефолт для провайдеров без своей
     /// пагинации лайков: весь [`Self::liked`] одной страницей
     /// (`next = None`).
-    async fn liked_page(&self, _cursor: Option<&str>) -> Result<TrackPage> {
+    async fn liked_page(&self, cursor: Option<&str>) -> Result<TrackPage> {
+        if cursor.is_some() {
+            return Ok(TrackPage { tracks: Vec::new(), next: None });
+        }
         Ok(TrackPage { tracks: self.liked().await?, next: None })
     }
 

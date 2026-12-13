@@ -35,6 +35,11 @@ use tmus_core::model::{ProviderId, StreamSource};
 /// зависший — вешает плеер, поэтому обрывается.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Максимальный размер вывода `yt-dlp` (64 МиБ для JSON, 1 МиБ для stderr),
+/// чтобы сбойный/огромный вывод не приводил к OOM.
+const MAX_STDOUT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_STDERR_BYTES: u64 = 1024 * 1024;
+
 /// Подготовленный вызов yt-dlp: путь к бинарю + общий таймаут.
 pub struct YtDlp {
     binary: PathBuf,
@@ -81,9 +86,21 @@ impl YtDlp {
     /// Полный разбор страницы: `yt-dlp -J`. Ожидается, что yt-dlp выберет
     /// формат по `req.format` — наружу уходит только выбранный элемент.
     pub async fn media(&self, req: &YtDlpRequest<'_>) -> crate::Result<YtDlpMedia> {
-        let mut args: Vec<String> = vec!["--no-warnings".into(), "--quiet".into(), "-J".into()];
-        args.push("-f".into());
-        args.push(req.format.into());
+        if !(req.page_url.starts_with("https://") || req.page_url.starts_with("http://")) {
+            return Err(ProviderError::Format {
+                provider: req.provider,
+                reason: format!("недопустимый URL для yt-dlp: {}", req.page_url),
+            });
+        }
+        let mut args: Vec<String> = vec![
+            "--ignore-config".into(),
+            "--no-playlist".into(),
+            "--no-warnings".into(),
+            "--quiet".into(),
+            "-J".into(),
+            "-f".into(),
+            req.format.into(),
+        ];
         for ea in req.extractor_args {
             args.push("--extractor-args".into());
             args.push((*ea).into());
@@ -91,6 +108,7 @@ impl YtDlp {
         if let Some(cookies) = req.cookies {
             args.extend(cookies.as_ytdlp_args());
         }
+        args.push("--".into());
         args.push(req.page_url.into());
 
         let out = self.run(&args, req.provider).await?;
@@ -131,22 +149,22 @@ impl YtDlp {
         // от дедлока: `-J`-ответ — мегабайты, пайп (64 КиБ) забивается,
         // yt-dlp висит на записи, а мы на wait() — классический тупик,
         // если читать stdout только после завершения.
-        let mut stdout_pipe = child
+        let stdout_pipe = child
             .stdout
             .take()
             .expect("stdout запрошен пайпом при спавне");
-        let mut stderr_pipe = child
+        let stderr_pipe = child
             .stderr
             .take()
             .expect("stderr запрошен пайпом при спавне");
         let stdout_task = tokio::spawn(async move {
             let mut buf = Vec::new();
-            let _ = stdout_pipe.read_to_end(&mut buf).await;
+            let _ = stdout_pipe.take(MAX_STDOUT_BYTES).read_to_end(&mut buf).await;
             buf
         });
         let stderr_task = tokio::spawn(async move {
             let mut buf = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buf).await;
+            let _ = stderr_pipe.take(MAX_STDERR_BYTES).read_to_end(&mut buf).await;
             buf
         });
 
@@ -162,19 +180,17 @@ impl YtDlp {
                 // таблице процессов.
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                stdout_task.abort();
+                stderr_task.abort();
                 return Err(ProviderError::Tool {
                     tool: "yt-dlp",
-                    reason: format!("yt-dlp не ответил за {}с", self.timeout.as_secs()),
+                    reason: format!("yt-dlp не ответил за {:.1}с", self.timeout.as_secs_f64()),
                 });
             }
         };
 
-        let stdout = stdout_task
-            .await
-            .expect("задача чтения stdout не может запаниковать");
-        let stderr = stderr_task
-            .await
-            .expect("задача чтения stderr не может запаниковать");
+        let stdout = stdout_task.await.unwrap_or_default();
+        let stderr = stderr_task.await.unwrap_or_default();
 
         if !status.success() {
             let stderr = String::from_utf8_lossy(&stderr);
@@ -217,7 +233,7 @@ fn stderr_error(provider: ProviderId, stderr: &str) -> ProviderError {
         || stderr.contains("confirm you're not a bot");
     if bot_gate {
         ProviderError::Auth { provider, reason }
-    } else if reason.to_lowercase().contains("drm protected") {
+    } else if stderr.to_lowercase().contains("drm protected") {
         ProviderError::Unplayable { provider, reason }
     } else {
         ProviderError::Tool {
@@ -269,13 +285,21 @@ fn parse_media(provider: ProviderId, value: &serde_json::Value) -> crate::Result
     })
 }
 
-/// `expires_at` из параметра `expire=<unix_ts>` в URL. Нет параметра —
-/// `None`: незнакомые провайдеры не обязаны иметь срок, а googlevideo-ссылка
-/// (~6 ч) без учёта срока неизбежно протухнет в кэше.
-fn parse_expire(url: &str) -> Option<std::time::SystemTime> {
-    let start = url.split(&['?', '&']).find_map(|q| q.strip_prefix("expire="))?;
-    let ts: u64 = start.parse().ok()?;
-    Some(std::time::UNIX_EPOCH + Duration::from_secs(ts))
+/// `expires_at` из параметра `expire=<unix_ts>` / `Expires=<unix_ts>` в URL.
+/// Безопасно обрабатывает `#fragment` и переполнение `SystemTime` (`checked_add`).
+pub fn parse_expire(url: &str) -> Option<std::time::SystemTime> {
+    let query = url.split_once('?')?.1;
+    let query = query.split_once('#').map_or(query, |(q, _)| q);
+    let val = query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k.eq_ignore_ascii_case("expire") || k.eq_ignore_ascii_case("expires") {
+            Some(v)
+        } else {
+            None
+        }
+    })?;
+    let ts: u64 = val.parse().ok()?;
+    std::time::UNIX_EPOCH.checked_add(Duration::from_secs(ts))
 }
 
 #[cfg(test)]
@@ -452,5 +476,20 @@ mod tests {
             }
             other => panic!("ожидался Tool, получен {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_expire_handles_cloudfront_fragment_and_overflow() {
+        let sc = "https://cf-media.sndcdn.com/x.mp3?Policy=abc&Expires=1799999999#frag";
+        let got = parse_expire(sc).expect("Expires должен распознаться");
+        assert_eq!(
+            got.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            1799999999
+        );
+        assert_eq!(
+            parse_expire("https://example.com/a?expire=18446744073709551615"),
+            None,
+            "переполнение SystemTime не должно паниковать"
+        );
     }
 }

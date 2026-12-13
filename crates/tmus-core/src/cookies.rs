@@ -119,10 +119,14 @@ impl CookieJar {
         self.values.is_empty()
     }
 
-    /// Пустые имена и значения не кладём: в заголовке они дают
-    /// бессмысленный `k=`, а сервер на такое отвечает отказом.
+    /// Пустые имена/значения и управляющие/разделительные символы не кладём:
+    /// иначе в заголовке `Cookie:` получится инъекция или битый заголовок.
     fn push(&mut self, name: String, value: String) {
-        if name.is_empty() || value.is_empty() {
+        if name.is_empty()
+            || value.is_empty()
+            || name.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b';' || b == b'=')
+            || value.bytes().any(|b| b < 0x20 || b == 0x7f || b == b';')
+        {
             return;
         }
         self.values.insert(name, value);
@@ -146,7 +150,9 @@ pub fn source_from_config(cfg: &Config) -> Result<CookieSource> {
 
 /// Порядок поиска профиля — по убыванию вероятности живой сессии.
 fn autodetect() -> Option<CookieSource> {
-    let config_dir = directories::BaseDirs::new()?.config_dir().to_path_buf();
+    let base = directories::BaseDirs::new()?;
+    let config_dir = base.config_dir().to_path_buf();
+    let home_dir = base.home_dir().to_path_buf();
 
     // 1. Профиль приложения YTM Desktop. Замерено: здесь лежит живая
     //    сессия YouTube Music, файл `Cookies` — прямо в каталоге.
@@ -158,17 +164,21 @@ fn autodetect() -> Option<CookieSource> {
         return Some(chromium_source(&db));
     }
 
-    // 2. Zen: у него свой корень профилей, но база та же, что у Firefox.
-    if let Some(db) = profile_db(&config_dir.join("zen"), |_| true) {
-        return Some(firefox_source(&db));
+    // 2. Zen: корень профилей бывает и в `~/.zen`, и в `~/.config/zen`.
+    for root in [home_dir.join(".zen"), config_dir.join("zen")] {
+        if let Some(db) = profile_db(&root, |_| true) {
+            return Some(firefox_source(&db));
+        }
     }
 
-    // 3. Firefox: берём только релизный профиль, он у обычного человека
-    //    один.
-    if let Some(db) = profile_db(&config_dir.join("mozilla").join("firefox"), |name| {
-        name.ends_with(".default-release")
-    }) {
-        return Some(firefox_source(&db));
+    // 3. Firefox: стандартный Linux-путь `~/.mozilla/firefox` и XDG-вариант.
+    for root in [
+        home_dir.join(".mozilla").join("firefox"),
+        config_dir.join("mozilla").join("firefox"),
+    ] {
+        if let Some(db) = profile_db(&root, |name| name.ends_with(".default-release")) {
+            return Some(firefox_source(&db));
+        }
     }
 
     // 4. Chromium.
@@ -294,6 +304,17 @@ pub fn jar_for_domain(src: &CookieSource, domain_suffix: &str) -> Result<CookieJ
     }
 }
 
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn read_chromium(db: &Path, domain_suffix: &str) -> Result<CookieJar> {
     let copy = TempCopy::of(db).map_err(|reason| cookies_err(db, reason))?;
     let conn = rusqlite::Connection::open_with_flags(
@@ -311,34 +332,76 @@ fn read_chromium(db: &Path, domain_suffix: &str) -> Result<CookieJar> {
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(0);
 
-    let pattern = format!("%{domain_suffix}");
-    let mut stmt = conn
-        .prepare("SELECT name, value, encrypted_value FROM cookies WHERE host_key LIKE ?1")
-        .map_err(|err| cookies_err(db, format!("таблица cookies читается не так: {err}")))?;
-    let rows = stmt
-        .query_map([pattern], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
+    // Chromium хранит expires_utc в микросекундах от 1601-01-01; 0 — сессионная cookie.
+    let cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(cookies)")
+        .ok()
+        .and_then(|mut s| {
+            let names: std::result::Result<Vec<String>, _> =
+                s.query_map([], |r| r.get::<_, String>(1)).ok()?.collect();
+            names.ok()
         })
-        .map_err(|err| cookies_err(db, format!("запрос к cookies не выполнился: {err}")))?;
+        .unwrap_or_default();
+    let has_expires = cols.iter().any(|n| n == "expires_utc");
+    let has_top_frame = cols.iter().any(|n| n == "top_frame_site_key");
+    let now_chrome_us: i64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs().saturating_add(11_644_473_600)).saturating_mul(1_000_000) as i64)
+        .unwrap_or(0);
+
+    let pattern = format!("%{}", escape_like(domain_suffix));
+    let mut sql = String::from(
+        "SELECT host_key, name, value, encrypted_value FROM cookies WHERE host_key LIKE ?1 ESCAPE '\\'",
+    );
+    if has_top_frame {
+        // Исключаем CHIPS-партиционированные сторонние cookies, чтобы они не затирали first-party.
+        sql.push_str(" AND top_frame_site_key = ''");
+    }
+    if has_expires {
+        sql.push_str(" AND (expires_utc = 0 OR expires_utc > ?2)");
+    }
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|err| cookies_err(db, format!("таблица cookies читается не так: {err}")))?;
+    let map_row = |row: &rusqlite::Row<'_>| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Vec<u8>>(3)?,
+        ))
+    };
+    let rows: Vec<_> = if has_expires {
+        stmt.query_map(rusqlite::params![pattern, now_chrome_us], map_row)
+            .map_err(|err| cookies_err(db, format!("запрос к cookies не выполнился: {err}")))?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|err| cookies_err(db, format!("строка cookies не прочиталась: {err}")))?
+    } else {
+        stmt.query_map([pattern], map_row)
+            .map_err(|err| cookies_err(db, format!("запрос к cookies не выполнился: {err}")))?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|err| cookies_err(db, format!("строка cookies не прочиталась: {err}")))?
+    };
+
+    // Деривация PBKDF2 один раз на чтение базы вместо каждого ряда.
+    let key_peanuts = derive_key(PASSWORD);
+    let key_empty = derive_key(PASSWORD_EMPTY);
 
     let mut jar = CookieJar::default();
     let mut failed = 0usize;
     let mut first_reason: Option<String> = None;
 
-    for row in rows {
-        let (name, plain, blob) =
-            row.map_err(|err| cookies_err(db, format!("строка cookies не прочиталась: {err}")))?;
+    for (host_key, name, plain, blob) in rows {
+        if !host_matches(&host_key, domain_suffix) {
+            continue;
+        }
 
         // Незашифрованное значение Chromium пишет в `value`, шифрованное
         // — только в `encrypted_value`.
         let value = match plain.filter(|value| !value.is_empty()) {
             Some(plain) => Some(plain),
             None if blob.is_empty() => None,
-            None => match decrypt_chromium(&blob, meta_version) {
+            None => match decrypt_chromium_with_keys(&blob, meta_version, &key_peanuts, &key_empty) {
                 Ok(value) => Some(value),
                 Err(reason) => {
                     failed += 1;
@@ -390,20 +453,46 @@ fn read_firefox(db: &Path, domain_suffix: &str) -> Result<CookieJar> {
         .map_err(|err| cookies_err(db, format!("системное время некорректно: {err}")))?;
     // Firefox 142 / схема 16 перевели expiry из секунд в миллисекунды.
     let cutoff = if schema >= 16 { now.as_millis() as i64 } else { now.as_secs() as i64 };
-    let pattern = format!("%{domain_suffix}");
+    let has_origin_attrs = conn
+        .prepare("PRAGMA table_info(moz_cookies)")
+        .ok()
+        .and_then(|mut s| {
+            let names: std::result::Result<Vec<String>, _> =
+                s.query_map([], |r| r.get::<_, String>(1)).ok()?.collect();
+            Some(names.ok()?.iter().any(|n| n == "originAttributes"))
+        })
+        .unwrap_or(false);
+    let pattern = format!("%{}", escape_like(domain_suffix));
+    // В Firefox/Zen Total Cookie Protection хранит сторонние embed-cookies
+    // с originAttributes = '^partitionKey=...': без этого фильтра они
+    // перезаписывают first-party cookies (__Secure-YNID, VISITOR_INFO1_LIVE и т.п.).
+    let sql = if has_origin_attrs {
+        "SELECT host, name, value FROM moz_cookies
+         WHERE host LIKE ?1 ESCAPE '\\' AND originAttributes = '' AND (expiry = 0 OR expiry > ?2)"
+    } else {
+        "SELECT host, name, value FROM moz_cookies
+         WHERE host LIKE ?1 ESCAPE '\\' AND (expiry = 0 OR expiry > ?2)"
+    };
     let mut stmt = conn
-        .prepare("SELECT name, value FROM moz_cookies WHERE host LIKE ?1 AND expiry > ?2")
+        .prepare(sql)
         .map_err(|err| cookies_err(db, format!("таблица moz_cookies читается не так: {err}")))?;
     let rows = stmt
         .query_map(rusqlite::params![pattern, cutoff], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })
         .map_err(|err| cookies_err(db, format!("запрос к moz_cookies не выполнился: {err}")))?;
 
     let mut jar = CookieJar::default();
     for row in rows {
-        let (name, value) =
+        let (host, name, value) =
             row.map_err(|err| cookies_err(db, format!("строка cookies не прочиталась: {err}")))?;
+        if !host_matches(&host, domain_suffix) {
+            continue;
+        }
         jar.push(name, value);
     }
 
@@ -414,15 +503,22 @@ fn read_firefox(db: &Path, domain_suffix: &str) -> Result<CookieJar> {
 ///
 /// Ошибка — строка с причиной, потому что решение «пропустить значение»
 /// или «упасть» принимает вызывающий.
-fn decrypt_chromium(blob: &[u8], meta_version: i64) -> std::result::Result<String, String> {
+fn decrypt_chromium_with_keys(
+    blob: &[u8],
+    meta_version: i64,
+    key_peanuts: &[u8; KEY_LEN],
+    key_empty: &[u8; KEY_LEN],
+) -> std::result::Result<String, String> {
     let Some((version, body)) = blob.split_at_checked(3) else {
         return Err("значение короче заголовка версии".to_owned());
     };
 
     match version {
-        b"v10" => cbc_try(PASSWORD, body, meta_version)
-            .or_else(|| cbc_try(PASSWORD_EMPTY, body, meta_version))
-            .or_else(|| gcm_try(PASSWORD, body, meta_version))
+        // Аутентифицированный GCM пробуем раньше CBC, чтобы исключить ложные
+        // срабатывания на неаутентифицированном PKCS7.
+        b"v10" => gcm_try_key(key_peanuts, body, meta_version)
+            .or_else(|| cbc_try_key(key_peanuts, body, meta_version))
+            .or_else(|| cbc_try_key(key_empty, body, meta_version))
             .ok_or_else(|| {
                 "значение v10 не расшифровалось: ни один из известных ключей не подошёл"
                     .to_owned()
@@ -441,18 +537,16 @@ fn derive_key(password: &[u8]) -> [u8; KEY_LEN] {
     key
 }
 
-fn cbc_try(password: &[u8], body: &[u8], meta_version: i64) -> Option<String> {
-    let key = derive_key(password);
-    let plain = cbc_decrypt(&key, &IV, body)?;
+fn cbc_try_key(key: &[u8; KEY_LEN], body: &[u8], meta_version: i64) -> Option<String> {
+    let plain = cbc_decrypt(key, &IV, body)?;
     finish(unpad_pkcs7(plain)?, meta_version)
 }
 
-fn gcm_try(password: &[u8], body: &[u8], meta_version: i64) -> Option<String> {
+fn gcm_try_key(key: &[u8; KEY_LEN], body: &[u8], meta_version: i64) -> Option<String> {
     if body.len() < GCM_NONCE_LEN + GCM_TAG_LEN {
         return None;
     }
-    let key = derive_key(password);
-    let cipher = Aes128Gcm::new_from_slice(&key).ok()?;
+    let cipher = Aes128Gcm::new_from_slice(key).ok()?;
     let nonce = Nonce::try_from(&body[..GCM_NONCE_LEN]).ok()?;
     let plain = cipher.decrypt(&nonce, &body[GCM_NONCE_LEN..]).ok()?;
     finish(plain, meta_version)
@@ -530,7 +624,7 @@ fn parse_netscape(text: &str, domain_suffix: &str) -> CookieJar {
         }
 
         let mut fields = line.splitn(7, '\t');
-        let (Some(host), Some(_flag), Some(_path), Some(_secure), Some(_expiry), Some(name), Some(value)) = (
+        let (Some(host), Some(_flag), Some(_path), Some(_secure), Some(expiry), Some(name), Some(value)) = (
             fields.next(),
             fields.next(),
             fields.next(),
@@ -544,6 +638,16 @@ fn parse_netscape(text: &str, domain_suffix: &str) -> CookieJar {
 
         if !host_matches(host, domain_suffix) {
             continue;
+        }
+        if let Ok(exp) = expiry.trim().parse::<u64>() {
+            if exp > 0 {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                if exp <= now {
+                    continue;
+                }
+            }
         }
         jar.push(name.to_owned(), value.to_owned());
     }
@@ -587,12 +691,27 @@ impl TempCopy {
             .ok_or_else(|| "у пути к базе нет имени файла".to_owned())?
             .to_os_string();
 
-        let dir = std::env::temp_dir().join(format!(
-            "tmus-cookies-{}-{}",
+        // Предпочитаем XDG_RUNTIME_DIR (уже приватный tmpfs 0700), иначе temp_dir;
+        // сам каталог создаём исключительно с правами 0700 и уникальным именем.
+        let base_dir = directories::BaseDirs::new()
+            .and_then(|d| d.runtime_dir().map(Path::to_path_buf))
+            .unwrap_or_else(std::env::temp_dir);
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = base_dir.join(format!(
+            "tmus-cookies-{}-{}-{nonce:x}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir)
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&dir)
             .map_err(|err| format!("временный каталог {} не создался: {err}", dir.display()))?;
 
         // Копия создаётся до попытки чтения: при ошибке Drop уберёт
@@ -603,13 +722,26 @@ impl TempCopy {
         };
         std::fs::copy(db, &copy.path)
             .map_err(|err| format!("база не скопировалась: {err}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Исходная база может быть read-only (0444); SQLite WAL-копии нужен rw.
+            let _ = std::fs::set_permissions(&copy.path, std::fs::Permissions::from_mode(0o600));
+        }
 
         for suffix in ["-wal", "-shm", "-journal"] {
             let mut sidecar = name.clone();
             sidecar.push(suffix);
             let src = db.with_file_name(&sidecar);
             if src.is_file() {
-                let _ = std::fs::copy(&src, copy.dir.join(&sidecar));
+                let dst = copy.dir.join(&sidecar);
+                std::fs::copy(&src, &dst)
+                    .map_err(|err| format!("не удалось скопировать журнал {suffix}: {err}"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
+                }
             }
         }
 
@@ -848,5 +980,83 @@ mod tests {
         let jar = jar_for_domain(&source, "soundcloud.com").expect("разбор файла");
 
         assert!(jar.is_empty());
+    }
+
+    #[test]
+    fn netscape_drops_expired_and_suffix_spoofed_domains() {
+        let (_dir, source) = netscape_file(
+            "evilyoutube.com\tTRUE\t/\tTRUE\t0\tEVIL\tbad\n\
+             .youtube.com\tTRUE\t/\tTRUE\t1\tEXPIRED\told\n\
+             .youtube.com\tTRUE\t/\tTRUE\t0\tGOOD\tok\n",
+        );
+
+        let jar = jar_for_domain(&source, "youtube.com").expect("разбор файла");
+        assert_eq!(jar.get("EVIL"), None);
+        assert_eq!(jar.get("EXPIRED"), None);
+        assert_eq!(jar.get("GOOD"), Some("ok"));
+    }
+
+    #[test]
+    fn chromium_sqlite_rejects_suffix_spoofed_host() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = write_chromium_db(dir.path(), 20, b"");
+        let conn = rusqlite::Connection::open(&db).expect("open");
+        conn.execute(
+            "INSERT INTO cookies (host_key, name, value, encrypted_value) VALUES ('evilyoutube.com', 'LEAK', 'bad', X'')",
+            [],
+        )
+        .expect("insert");
+        conn.execute(
+            "INSERT INTO cookies (host_key, name, value, encrypted_value) VALUES ('.youtube.com', 'GOOD', 'ok', X'')",
+            [],
+        )
+        .expect("insert");
+        drop(conn);
+
+        let profile = db.parent().expect("каталог профиля");
+        let jar = jar_for_domain(
+            &CookieSource::Browser {
+                spec: format!("chromium:{}", profile.display()),
+            },
+            "youtube.com",
+        )
+        .expect("чтение");
+        assert_eq!(jar.get("LEAK"), None);
+        assert_eq!(jar.get("GOOD"), Some("ok"));
+    }
+
+    #[test]
+    fn firefox_sqlite_ignores_partitioned_third_party_cookies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("cookies.sqlite");
+        let conn = rusqlite::Connection::open(&db).expect("open");
+        conn.execute_batch(
+            "PRAGMA user_version = 16;
+             CREATE TABLE moz_cookies (
+                 originAttributes TEXT NOT NULL DEFAULT '',
+                 host TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 value TEXT NOT NULL,
+                 expiry INTEGER NOT NULL
+             );
+             INSERT INTO moz_cookies (originAttributes, host, name, value, expiry) VALUES
+                 ('', '.youtube.com', '__Secure-YNID', 'first-party', 0),
+                 ('^partitionKey=%28https%2Cgoogle.com%29', '.youtube.com', '__Secure-YNID', 'third-party-overwrite', 0),
+                 ('^partitionKey=%28https%2Creddit.com%29', '.youtube.com', '__Secure-ROLLOUT_TOKEN', 'third-party-only', 0),
+                 ('', 'evilyoutube.com', 'EVIL', 'spoof', 0);",
+        )
+        .expect("seed");
+        drop(conn);
+
+        let jar = jar_for_domain(
+            &CookieSource::Browser {
+                spec: format!("firefox:{}", dir.path().display()),
+            },
+            "youtube.com",
+        )
+        .expect("чтение moz_cookies");
+        assert_eq!(jar.get("__Secure-YNID"), Some("first-party"));
+        assert_eq!(jar.get("__Secure-ROLLOUT_TOKEN"), None);
+        assert_eq!(jar.get("EVIL"), None);
     }
 }

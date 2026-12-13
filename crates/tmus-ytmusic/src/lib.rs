@@ -504,7 +504,12 @@ impl Catalog for YtMusic {
         };
         self.tube
             .playlist_edit_remove(&playlist.id, &set_video_id)
-            .await
+            .await?;
+        self.set_video_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(playlist.id.clone(), track.id.clone()));
+        Ok(())
     }
 
     async fn playlist_delete(&self, playlist: &PlaylistId) -> Result<()> {
@@ -540,6 +545,15 @@ impl Resolver for YtMusic {
         // — не ошибка для вызывающего, а повод вернуться к yt-dlp, поэтому
         // причина только в debug-лог. «Made for kids» VISIONOS не отдаёт —
         // штатный случай фолбэка, см. `innertube`.
+        if track.id.is_empty()
+            || track
+                .id
+                .bytes()
+                .any(|b| matches!(b, b'/' | b'?' | b'#' | b'&' | b' ' | b'\r' | b'\n'))
+        {
+            return Err(ProviderError::NoSuchTrack(track.clone()));
+        }
+
         if self.fast_resolve {
             match self.fast_source(&track.id).await {
                 Ok(source) => return Ok(source),
@@ -551,20 +565,9 @@ impl Resolver for YtMusic {
             }
         }
 
-        // Цепочка клиентов: первый, чья ссылка прошла пробу, выигрывает.
-        // Живость решает [`probe_passed`] (см. тест), здесь только io:
-        // резолв, проба, лог. Не победил никто — наружу уходит ошибка с
-        // причиной последнего отказа: прежние причины к этому моменту
-        // уже история.
         let mut last_error: Option<ProviderError> = None;
         for (client, base) in RESOLVE_CHAIN {
             let page_url = format!("{base}{}", track.id);
-            // yt-dlp требует пару `IE_KEY:ARGS`, а не голое имя клиента:
-            // `--extractor-args "mweb"` он отвергает с «wrong
-            // --extractor-args formatting» (поймано живым прогоном
-            // 21.09.2026, юнит-тесты этого не видели). Отдельная
-            // привязка — срез обязан жить через .await, а временный
-            // массив в выражении запроса жил бы только до него.
             let arg = extractor_arg(client);
             let extractor_args = [arg.as_str()];
             let media = match self
@@ -573,14 +576,16 @@ impl Resolver for YtMusic {
                     provider: self.id,
                     page_url: &page_url,
                     format: &self.format,
-                    // Без пина `player_client` yt-dlp уходит в дефолт,
-                    // чьи ссылки Google режет 403 — см. `RESOLVE_CHAIN`.
                     extractor_args: &extractor_args,
                     cookies: Some(&self.cookies),
                 })
                 .await
             {
                 Ok(media) => media,
+                // DRM (Unplayable) и бот-гейт (Auth) не чинятся перебором
+                // клиентов — отдаём исходную семантику ошибки немедленно.
+                Err(err @ ProviderError::Unplayable { .. })
+                | Err(err @ ProviderError::Auth { .. }) => return Err(err),
                 Err(error) => {
                     tracing::debug!(
                         provider = "ytmusic",

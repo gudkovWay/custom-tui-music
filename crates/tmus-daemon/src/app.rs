@@ -74,7 +74,7 @@ pub struct App {
     /// он снимает файл сокета и убивает mpv. Вызов `std::process::exit`
     /// из подсистемы обходил бы обе очистки — замерено, оставались
     /// осиротевшие mpv по ~100 МБ и мёртвый файл сокета.
-    shutdown: tokio::sync::Notify,
+    shutdown: tokio::sync::watch::Sender<bool>,
     /// Момент последней попытки перечитать cookies, по провайдеру.
     /// Без кулдауна ливень auth-ошибок превращается в ливень чтений
     /// профиля браузера.
@@ -104,6 +104,7 @@ impl App {
         let connected: Vec<String> =
             registry.iter().map(|provider| provider.id().as_str().to_owned()).collect();
         let catalog_source = resolve_catalog_source(saved.as_ref(), connected);
+        let (shutdown, _) = tokio::sync::watch::channel(false);
         let arc = Arc::new(Self {
             player,
             registry,
@@ -117,7 +118,7 @@ impl App {
             radio: tokio::sync::Mutex::new(None),
             liked_pager: tokio::sync::Mutex::new(()),
             radio_generation: std::sync::atomic::AtomicU64::new(0),
-            shutdown: tokio::sync::Notify::new(),
+            shutdown,
             auth_retry: std::sync::Mutex::new(std::collections::HashMap::new()),
             self_arc: std::sync::OnceLock::new(),
             resolve_gate,
@@ -148,7 +149,7 @@ impl App {
     /// Доступ к кэшу под замком. Замыкание, а не `&Cache`: так guard
     /// нельзя случайно пронести через `await` и получить взаимоблокировку.
     pub fn with_cache<R>(&self, f: impl FnOnce(&Cache) -> R) -> R {
-        let cache = self.cache.lock().expect("замок кэша отравлен паникой");
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         f(&cache)
     }
 
@@ -161,13 +162,23 @@ impl App {
     }
 
     /// Попросить демон погаситься. Возврата к работе нет.
+    /// `watch::channel` хранит флаг, поэтому ранний shutdown до `wait_shutdown()`
+    /// не теряется (в отличие от `Notify::notify_waiters()`).
     pub fn request_shutdown(&self) {
-        self.shutdown.notify_waiters();
+        let _ = self.shutdown.send(true);
     }
 
     /// Дождаться просьбы погаситься.
     pub async fn wait_shutdown(&self) {
-        self.shutdown.notified().await;
+        let mut rx = self.shutdown.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
     }
 
     /// Подписаться на поток событий. Отстающий подписчик теряет старые
@@ -243,7 +254,14 @@ impl App {
                 Ok(Payload::Ack(Ack::default()))
             }
             Cmd::Play => {
-                self.player.mpv().pause(false).await?;
+                let state = self.player.state().await;
+                if state.status == PlaybackStatus::Stopped {
+                    if let Some(track) = state.track {
+                        self.play_known(&track.id).await?;
+                    }
+                } else {
+                    self.player.mpv().pause(false).await?;
+                }
                 self.emit_state().await;
                 Ok(Payload::Ack(Ack::default()))
             }
@@ -253,7 +271,7 @@ impl App {
                 Ok(Payload::Ack(Ack::default()))
             }
             Cmd::Stop => {
-                self.player.mpv().stop().await?;
+                self.player.stop_playback().await?;
                 self.emit_state().await;
                 Ok(Payload::Ack(Ack::default()))
             }
@@ -267,13 +285,34 @@ impl App {
             }
             Cmd::Seek { position } => {
                 self.player.mpv().seek_absolute(position).await?;
+                self.player.set_cached_position(Some(position)).await;
+                self.emit(Event::Position {
+                    position,
+                    duration: self.player.state().await.duration,
+                });
                 Ok(Payload::Ack(Ack::default()))
             }
             Cmd::SeekBy { delta } => {
+                if !delta.is_finite() {
+                    anyhow::bail!("недопустимый сдвиг позиции");
+                }
                 self.player.mpv().seek_relative(delta).await?;
+                let st = self.player.state().await;
+                if let Some(cur) = st.position {
+                    let next_secs = (cur.as_secs_f64() + delta).max(0.0);
+                    let next = std::time::Duration::from_secs_f64(next_secs);
+                    self.player.set_cached_position(Some(next)).await;
+                    self.emit(Event::Position {
+                        position: next,
+                        duration: st.duration,
+                    });
+                }
                 Ok(Payload::Ack(Ack::default()))
             }
             Cmd::SetVolume { volume } => {
+                if !volume.is_finite() {
+                    anyhow::bail!("недопустимое значение громкости");
+                }
                 self.player.set_volume(volume.clamp(0.0, 100.0)).await?;
                 self.emit_state().await;
                 Ok(Payload::Ack(Ack::default()))
@@ -358,25 +397,26 @@ impl App {
             }
             Cmd::QueueAppend { tracks } => {
                 let resolved = self.hydrate(&tracks)?;
-                let len = self
+                let (len, index) = self
                     .player
                     .with_queue(|q| {
                         for track in resolved {
                             q.append(track);
                         }
-                        q.len()
+                        (q.len(), q.current_index())
                     })
                     .await;
-                let index = self.player.with_queue(|q| q.current_index()).await;
                 self.emit(Event::QueueChanged { len, index });
                 Ok(Payload::Ack(Ack::default()))
             }
             Cmd::QueueClear => {
                 // Явная замена контекста: хвост радио к пустой очереди
-                // не прирастает.
+                // не прирастает, и mpv останавливается с очисткой current/pending.
                 self.cancel_radio().await;
                 self.player.with_queue(|q| q.clear()).await;
+                let _ = self.player.stop_playback().await;
                 self.emit(Event::QueueChanged { len: 0, index: None });
+                self.emit_state().await;
                 Ok(Payload::Ack(Ack::default()))
             }
             Cmd::QueueGoto { index } => {
@@ -497,16 +537,25 @@ impl App {
             }
 
             Cmd::GetCatalogSource => {
-                Ok(Payload::Catalog(self.catalog_source.lock().expect("catalog source").clone()))
+                Ok(Payload::Catalog(
+                    self.catalog_source
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone(),
+                ))
             }
             Cmd::SetCatalogSource { source } => {
-                let mut guard = self.catalog_source.lock().expect("catalog source");
                 if let Some(provider) = &source.provider {
                     if self.registry.get_by_str(provider).is_none() {
                         anyhow::bail!("провайдер {provider} не подключён");
                     }
                 }
+                // Дисковый I/O вне std::sync::Mutex.
                 tmus_core::catalog_source::save(&self.paths, &source)?;
+                let mut guard = self
+                    .catalog_source
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 *guard = source;
                 Ok(Payload::Catalog(guard.clone()))
             }
@@ -738,9 +787,7 @@ impl App {
 /// Функция специфична для glibc; на других аллокаторах она просто
 /// ничего не сделает и вернёт 0.
 pub(crate) fn release_memory() {
-    // SAFETY: malloc_trim не принимает указателей и не имеет
-    // предусловий; аргумент — сколько байт оставить в запасе на вершине
-    // кучи, 0 значит «вернуть всё, что можно».
+    #[cfg(target_env = "gnu")]
     unsafe {
         libc::malloc_trim(0);
     }
@@ -1151,7 +1198,7 @@ mod tests {
             [yt("yt-old"), sc("sc-new")]);
         youtube.fail_pages.store(false, Ordering::SeqCst);
         let (tail, next) = app.playlist_tracks_page(&liked).await.expect("preserved cursors");
-        assert_eq!(tail, [sc("sc-tail"), yt("yt-tail")]);
+        assert_eq!(tail, [yt("yt-tail"), sc("sc-tail")]);
         assert_eq!(next, None);
         app.player.mpv().shutdown().await;
     }
@@ -1796,43 +1843,49 @@ mod tests {
             .collect()
     }
 
-    /// Полное чтение после протухания кладёт в кэш ВСЕ страницы, а курсор
-    /// остаётся на токене после последней взятой страницы: батч-потолок
-    /// не съедает хвост плейлиста — он остаётся доступен догрузке.
+    /// Полное чтение после протухания берёт первую страницу, а курсор
+    /// остаётся на токене следующей страницы: хвост плейлиста догружается
+    /// лениво через `playlist_tracks_page` до исчерпания.
     #[tokio::test]
-    async fn stale_playlist_tracks_reads_all_pages_and_keeps_cursor() {
+    async fn stale_playlist_tracks_reads_first_page_and_keeps_cursor() {
         let (app, provider, _dir) = app_full(false, false).await;
-        // 11 страниц по треку: PLAYLIST_BATCH_PAGES=10 заберёт первые
-        // десять, курсор обязан запомниться на "10".
-        provider.set_pages((0..11).map(|i| page_of(i, 1)).collect());
+        provider.set_pages((0..3).map(|i| page_of(i, 1)).collect());
         let playlist = PlaylistId::new(ProviderId::YTMUSIC, "LM");
 
-        let out = app.playlist_tracks(&playlist, false).await.expect("full read");
-        assert_eq!(out.len(), 10, "батч обязан взять первые десять страниц");
+        let out = app.playlist_tracks(&playlist, false).await.expect("first page");
+        assert_eq!(out.len(), 1, "начальное чтение обязано взять первую страницу");
         assert_eq!(
             app.with_cache(|c| c.playlist_tracks(&playlist)).expect("cached").len(),
-            10
+            1
         );
         assert_eq!(
             app.with_cache(|c| c.playlist_continuation(playlist.provider.as_str(), &playlist))
                 .expect("cursor"),
-            Some("10".to_owned()),
-            "токен после последней взятой страницы обязан сохраниться"
+            Some("1".to_owned()),
+            "токен после первой страницы обязан сохраниться"
         );
 
         // Догрузка добирает хвост: позиции продолжаются, затем
-        // исчерпание даёт пустую страницу с next=None.
-        let (first, next) = app
+        // исчерпание даёт None.
+        let (second, next) = app
             .playlist_tracks_page(&playlist)
             .await
-            .expect("page 10");
-        assert_eq!(first.len(), 1);
+            .expect("page 1");
+        assert_eq!(second.len(), 1);
+        assert_eq!(next, Some("2".to_owned()));
+
+        let (third, next) = app
+            .playlist_tracks_page(&playlist)
+            .await
+            .expect("page 2");
+        assert_eq!(third.len(), 1);
         assert_eq!(next, None);
+
         let cached = app
             .with_cache(|c| c.playlist_tracks(&playlist))
             .expect("cached");
-        assert_eq!(cached.len(), 11);
-        assert_eq!(cached[10].id.id, "v10", "догруженная страница встала в конец");
+        assert_eq!(cached.len(), 3);
+        assert_eq!(cached[2].id.id, "v2", "догруженная страница встала в конец");
         assert_eq!(
             app.with_cache(|c| c.playlist_continuation(playlist.provider.as_str(), &playlist))
                 .expect("cursor"),
@@ -1900,11 +1953,11 @@ mod tests {
         assert_eq!(after.track.as_ref().map(|t| &t.id), before.track.as_ref().map(|t| &t.id), "играющий трек не обязан меняться");
     }
 
-    /// Полное чтение с исчерпанием фиксирует «дочитано»: курсор None.
+    /// Одностраничный плейлист при первом чтении сразу фиксирует «дочитано»: курсор None.
     #[tokio::test]
     async fn full_read_to_exhaustion_clears_cursor() {
         let (app, provider, _dir) = app_full(false, false).await;
-        provider.set_pages(vec![page_of(0, 2), page_of(2, 1)]);
+        provider.set_pages(vec![page_of(0, 3)]);
         let playlist = PlaylistId::new(ProviderId::YTMUSIC, "PL1");
 
         let out = app.playlist_tracks(&playlist, false).await.expect("full read");
@@ -1932,19 +1985,19 @@ mod tests {
         }
     }
 
-    /// Полный путь догрузки через IPC: страницы аппендятся с
-    /// продолжающимися позициями, курсор движется, исчерпание даёт
-    /// пустую страницу.
+    /// Полный путь догрузки через IPC: первая страница берётся `LibraryTracks`,
+    /// последующие аппендятся с продолжающимися позициями, курсор движется,
+    /// исчерпание даёт пустую страницу.
     #[tokio::test]
     async fn library_tracks_page_appends_and_advances_cursor() {
         let (app, provider, _dir) = app_full(false, false).await;
-        // 12 страниц: полное чтение берёт десять, дальше — три догрузки.
-        provider.set_pages((0..12).map(|i| page_of(i, 1)).collect());
+        // 3 страницы: начальное чтение берёт первую, дальше — две догрузки.
+        provider.set_pages((0..3).map(|i| page_of(i, 1)).collect());
         let playlist = PlaylistId::new(ProviderId::YTMUSIC, "LM");
 
         app.handle(Cmd::LibraryTracks { playlist: playlist.clone(), refresh: false })
             .await
-            .expect("full read");
+            .expect("first page");
 
         let payload = app
             .handle(Cmd::LibraryTracksPage { playlist: playlist.clone() })
@@ -1953,8 +2006,8 @@ mod tests {
         match payload {
             Payload::TracksPage { tracks, next } => {
                 assert_eq!(tracks.len(), 1);
-                assert_eq!(tracks[0].id.id, "v10");
-                assert_eq!(next, Some("11".to_owned()));
+                assert_eq!(tracks[0].id.id, "v1");
+                assert_eq!(next, Some("2".to_owned()));
             }
             other => panic!("неожиданный ответ: {other:?}"),
         }
@@ -1964,7 +2017,7 @@ mod tests {
             .expect("page");
         match payload {
             Payload::TracksPage { tracks, next } => {
-                assert_eq!(tracks[0].id.id, "v11");
+                assert_eq!(tracks[0].id.id, "v2");
                 assert_eq!(next, None);
             }
             other => panic!("неожиданный ответ: {other:?}"),
@@ -1973,9 +2026,9 @@ mod tests {
         let cached = app
             .with_cache(|c| c.playlist_tracks(&playlist))
             .expect("cached");
-        assert_eq!(cached.len(), 12, "догруженные страницы обязаны попасть в кэш");
+        assert_eq!(cached.len(), 3, "догруженные страницы обязаны попасть в кэш");
         let ids: Vec<_> = cached.iter().map(|t| t.id.id.clone()).collect();
-        let expected: Vec<_> = (0..12).map(|i| format!("v{i}")).collect();
+        let expected: Vec<_> = (0..3).map(|i| format!("v{i}")).collect();
         assert_eq!(ids, expected, "позиции страниц обязаны продолжиться по порядку");
 
         // Повторный вызов после исчерпания — пусто, без похода в сеть.

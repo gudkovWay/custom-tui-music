@@ -81,6 +81,11 @@ impl Api {
         })
     }
 
+    /// Сбросить кэш числового id аккаунта при смене/перезагрузке сессии.
+    pub fn clear_uid(&self) {
+        *write(&self.uid) = None;
+    }
+
     /// Числовой id аккаунта из `/me`, кэшируется.
     async fn uid(&self) -> Result<String, ProviderError> {
         if let Some(uid) = read(&self.uid) {
@@ -108,10 +113,6 @@ impl Api {
         read(&self.client_id)
     }
 
-    fn poison_client_id(&self) {
-        *write(&self.client_id) = String::new();
-    }
-
     /// Обёртка запроса api-v2. `path_or_url` — путь относительно
     /// [`API_BASE`] либо абсолютный URL (продолжения пагинации приходят
     /// готовыми `next_href` с уже вшитым `client_id`, поэтому их
@@ -129,10 +130,6 @@ impl Api {
         json: Option<&Value>,
         auth_required: bool,
     ) -> Result<Value, ProviderError> {
-        let url = self.build_url(path_or_url);
-        // Аутентифицированные эндпоинты без oauth-параметра вообще не
-        // маршрутизируются (замерено: 404 вместо 401) — честный Auth до
-        // запроса избавляет от ложного «HTTP 404» для человека.
         if auth_required && self.oauth().is_none() {
             return Err(ProviderError::Auth {
                 provider: ProviderId::SOUNDCLOUD,
@@ -141,18 +138,13 @@ impl Api {
         }
         let mut attempt = 0;
         loop {
+            // URL собирается ВНУТРИ цикла, чтобы повтор после переизвлечения
+            // client_id действительно подставил свежий ключ (в т.ч. в next_href).
+            let url = self.build_url(path_or_url)?;
             let mut req = self.http.request(method.clone(), &url).query(query);
-            // Токен цепляется всегда, когда есть, а не только на
-            // «аутентифицированных» эндпоинтах: продолжения пагинации
-            // (next_href) тоже требуют сессию, а их ходят через get_url
-            // с auth_required=false (замерено 21.09.2026: 401 на хвосте
-            // лайков без заголовка).
             if let Some(oauth) = self.oauth() {
                 req = req.header(reqwest::header::AUTHORIZATION, oauth);
             }
-            // Браузерные cookies обязательны: бот-защита (datadome)
-            // сверяет их и на пишущих запросах отвечает 403-капчей без
-            // них (замерено 21.09.2026 на PUT-лайке).
             if let Some(cookie) = self.auth.cookie_header() {
                 req = req.header(reqwest::header::COOKIE, cookie);
             }
@@ -164,7 +156,6 @@ impl Api {
                 .await
                 .map_err(|error| ProviderError::Network(error.to_string()))?;
             let status = response.status();
-            // 200/201 — с телом; 204 (DELETE плейлистов) — без тела.
             match status.as_u16() {
                 200 | 201 => {
                     let value: Value = response
@@ -181,9 +172,7 @@ impl Api {
             }
 
             let body = response.text().await.unwrap_or_default();
-            if matches!(status.as_u16(), 401 | 403) && auth_required {
-                // Сессия отвергнута — client_id тут ни при чём, и
-                // повторять бессмысленно: чинится перелогином.
+            if status.as_u16() == 401 && auth_required {
                 self.auth.mark_expired();
                 return Err(ProviderError::Auth {
                     provider: ProviderId::SOUNDCLOUD,
@@ -191,13 +180,7 @@ impl Api {
                 });
             }
             if matches!(status.as_u16(), 401 | 403) && attempt == 0 {
-                // Скорее всего умер client_id (или запрос анонимный).
-                // Отравляем кэш, переизвлекаем и повторяем ОДИН раз:
-                // если снова отказ — наружу уходит Auth, потому что у
-                // SoundCloud нет различимого ответа «мёртвый client_id»
-                // против «мёртвая сессия» на этих кодах.
                 attempt += 1;
-                self.poison_client_id();
                 let fresh = self.extract_client_id().await?;
                 *write(&self.client_id) = fresh;
                 tracing::debug!(
@@ -207,6 +190,15 @@ impl Api {
                 );
                 continue;
             }
+            if matches!(status.as_u16(), 401 | 403) {
+                if auth_required {
+                    self.auth.mark_expired();
+                }
+                return Err(ProviderError::Auth {
+                    provider: ProviderId::SOUNDCLOUD,
+                    reason: format!("HTTP {status}; тело: {}", snippet(&body)),
+                });
+            }
             return Err(ProviderError::Format {
                 provider: ProviderId::SOUNDCLOUD,
                 reason: format!("HTTP {status}; тело: {}", snippet(&body)),
@@ -214,17 +206,102 @@ impl Api {
         }
     }
 
-    /// URL запроса: абсолютный — как есть, путь — приклеенный к базе с
-    /// `client_id` в query. У `next_href` client_id уже вшит сервисом.
-    fn build_url(&self, path_or_url: &str) -> String {
-        if path_or_url.starts_with("https://") {
-            return path_or_url.to_owned();
+    /// URL запроса: абсолютный — строго проверяем хост `api-v2.soundcloud.com`
+    /// (защита от утечки OAuth/Cookie через подменённый `next_href`) и
+    /// обновляем `client_id`; относительный — приклеиваем к [`API_BASE`].
+    fn build_url(&self, path_or_url: &str) -> Result<String, ProviderError> {
+        let cid = self.client_id();
+        if path_or_url.starts_with("https://") || path_or_url.starts_with("http://") {
+            let mut parsed = reqwest::Url::parse(path_or_url).map_err(|e| {
+                ProviderError::Format {
+                    provider: ProviderId::SOUNDCLOUD,
+                    reason: format!("невалидный URL SoundCloud: {e}"),
+                }
+            })?;
+            if parsed.scheme() != "https"
+                || parsed.host_str() != Some("api-v2.soundcloud.com")
+            {
+                return Err(ProviderError::Format {
+                    provider: ProviderId::SOUNDCLOUD,
+                    reason: format!(
+                        "запрещённый хост в SoundCloud URL: {:?}",
+                        parsed.host_str()
+                    ),
+                });
+            }
+            // Подменяем client_id на актуальный, если он был в query.
+            let pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .map(|(k, v)| {
+                    if k == "client_id" && !cid.is_empty() {
+                        (k.into_owned(), cid.clone())
+                    } else {
+                        (k.into_owned(), v.into_owned())
+                    }
+                })
+                .collect();
+            let has_cid = pairs.iter().any(|(k, _)| k == "client_id");
+            {
+                let mut q = parsed.query_pairs_mut();
+                q.clear();
+                for (k, v) in pairs {
+                    q.append_pair(&k, &v);
+                }
+                if !has_cid && !cid.is_empty() {
+                    q.append_pair("client_id", &cid);
+                }
+            }
+            return Ok(parsed.into());
         }
         let mut url = format!("{API_BASE}{path_or_url}");
         url.push(if url.contains('?') { '&' } else { '?' });
         url.push_str("client_id=");
-        url.push_str(&self.client_id());
-        url
+        url.push_str(&cid);
+        Ok(url)
+    }
+
+    /// Быстрый прямой резолв прогрессивного аудиопотока через api-v2 без yt-dlp.
+    pub async fn resolve_progressive_stream(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, Option<std::time::SystemTime>)>, ProviderError> {
+        validate_sc_id(id)?;
+        let path = format!("tracks/{id}");
+        let track = self
+            .request(reqwest::Method::GET, &path, &[], None, false)
+            .await?;
+        let track_auth = track
+            .get("track_authorization")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let transcodings = track
+            .pointer("/media/transcodings")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let chosen = transcodings.iter().find(|t| {
+            t.pointer("/format/protocol").and_then(Value::as_str) == Some("progressive")
+                && t.get("snipped").and_then(Value::as_bool) != Some(true)
+        });
+        let Some(transcoding) = chosen else {
+            return Ok(None);
+        };
+        let Some(media_url) = transcoding.get("url").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let query: Vec<(&str, &str)> = if track_auth.is_empty() {
+            Vec::new()
+        } else {
+            vec![("track_authorization", track_auth)]
+        };
+        let resolved = self
+            .request(reqwest::Method::GET, media_url, &query, None, false)
+            .await?;
+        let Some(stream_url) = resolved.get("url").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let expires_at = tmus_provider::ytdlp::parse_expire(stream_url);
+        Ok(Some((stream_url.to_owned(), expires_at)))
     }
 
     /// Извлечь живой client_id со страницы soundcloud.com: он зашит в
@@ -279,9 +356,10 @@ impl Api {
                 self.auth.mark_ready();
                 Ok(AuthStatus::Ready)
             }
-            // Отказ уже помечен внутри (mark_expired), наружу —
-            // состояние, а не ошибка: для UI это не сбой.
-            401 => Ok(self.auth.cached()),
+            401 => {
+                self.auth.mark_expired();
+                Ok(self.auth.cached())
+            }
             status => Err(ProviderError::Auth {
                 provider: ProviderId::SOUNDCLOUD,
                 reason: format!("проверка сессии вернула HTTP {status}"),
@@ -339,6 +417,7 @@ impl Api {
     /// Плейлист по id с пагинацией (`linked_partitioning`). Треки
     /// приходят целиком полем `tracks` — массивом, без пагинации.
     pub async fn playlist(&self, id: &str) -> Result<Value, ProviderError> {
+        validate_sc_id(id)?;
         let path = format!("playlists/{id}?linked_partitioning=1");
         self.request(reqwest::Method::GET, &path, &[], None, false)
             .await
@@ -369,6 +448,7 @@ impl Api {
     /// Лайк: `PUT users/:userId/track_likes/:id` (шаблон из JS-бандла
     /// веб-клиента; проверен live net-zero 21.09.2026).
     pub async fn like(&self, id: &str) -> Result<(), ProviderError> {
+        validate_sc_id(id)?;
         let uid = self.uid().await?;
         let path = format!("users/{uid}/track_likes/{id}");
         self.request(reqwest::Method::PUT, &path, &[], None, true)
@@ -378,6 +458,7 @@ impl Api {
 
     /// Снять лайк: `DELETE users/:userId/track_likes/:id`.
     pub async fn unlike(&self, id: &str) -> Result<(), ProviderError> {
+        validate_sc_id(id)?;
         let uid = self.uid().await?;
         let path = format!("users/{uid}/track_likes/{id}");
         self.request(reqwest::Method::DELETE, &path, &[], None, true)
@@ -414,11 +495,22 @@ impl Api {
 
     /// Удалить плейлист. Отвечает 204 без тела.
     pub async fn delete_playlist(&self, id: &str) -> Result<(), ProviderError> {
+        validate_sc_id(id)?;
         let path = format!("playlists/{id}");
         self.request(reqwest::Method::DELETE, &path, &[], None, true)
             .await?;
         Ok(())
     }
+}
+
+pub(crate) fn validate_sc_id(id: &str) -> Result<(), ProviderError> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ProviderError::Format {
+            provider: ProviderId::SOUNDCLOUD,
+            reason: format!("недопустимый идентификатор SoundCloud: {id:?}"),
+        });
+    }
+    Ok(())
 }
 
 /// URL JS-ассетов страницы. Regex ассетов ограничен доменом
@@ -462,16 +554,19 @@ fn client_id_in(code: &str) -> Option<&str> {
             rest = &rest[pos + NEEDLE.len()..];
             continue;
         };
-        let Some(quoted) = tail.trim_start().strip_prefix('"') else {
+        let trimmed = tail.trim_start();
+        let (quote, quoted) = if let Some(q) = trimmed.strip_prefix('"') {
+            ('"', q)
+        } else if let Some(q) = trimmed.strip_prefix('\'') {
+            ('\'', q)
+        } else {
             rest = &rest[pos + NEEDLE.len()..];
             continue;
         };
         let value: String = quoted.chars().take(32).collect();
         if value.len() == 32
             && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
-            // Индекс по байтам: многобайтовый хвост или обрезанная
-            // строка не должны паниковать — их просто пропускаем.
-            && quoted.get(32..).is_some_and(|s| s.starts_with('"'))
+            && quoted.get(32..).is_some_and(|s| s.starts_with(quote))
         {
             return Some(&quoted[..32]);
         }
@@ -533,5 +628,26 @@ mod tests {
         let long = "ё".repeat(400);
         let cut = snippet(&long);
         assert_eq!(cut.chars().count(), SNIPPET_CHARS + 1); // + многоточие
+    }
+
+    #[test]
+    fn build_url_blocks_ssrf_and_rewrites_client_id() {
+        let auth = std::sync::Arc::new(
+            ScAuth::load(&tmus_core::cookies::CookieSource::File {
+                path: std::path::PathBuf::from("/dev/null"),
+            })
+            .expect("empty auth"),
+        );
+        let api = Api::new(auth, &Config::default()).expect("api");
+        *write(&api.client_id) = "NEW_CLIENT_ID_123456789012345678".to_owned();
+
+        assert!(api.build_url("https://evil.example.com/steal").is_err());
+        assert!(api.build_url("http://api-v2.soundcloud.com/tracks/1").is_err());
+
+        let rewritten = api
+            .build_url("https://api-v2.soundcloud.com/search?q=test&client_id=OLD_ID")
+            .expect("allowed api-v2 host");
+        assert!(rewritten.contains("client_id=NEW_CLIENT_ID_123456789012345678"));
+        assert!(!rewritten.contains("OLD_ID"));
     }
 }

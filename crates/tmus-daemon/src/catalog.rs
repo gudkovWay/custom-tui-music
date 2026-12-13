@@ -46,6 +46,7 @@ const HOME_TTL_SECS: u64 = 600;
 pub(crate) struct HomeCache {
     key: String,
     at: Instant,
+    stale: bool,
     page: HomePage,
     cursors: HashMap<String, (String, String)>,
     next_cursor: u64,
@@ -193,7 +194,8 @@ impl App {
             .collect()
     }
 
-    /// Провайдеры под запрос: назван один — только он, не назван — все.
+    /// Провайдеры под запрос: назван один — только он, не назван — все
+    /// (`ytmusic` всегда идёт первым, остальные — в стабильном порядке реестра).
     pub(crate) fn targets(&self, provider: Option<&str>) -> anyhow::Result<Vec<&Arc<dyn tmus_provider::Provider>>> {
         match provider {
             Some(name) => {
@@ -203,7 +205,11 @@ impl App {
                     .ok_or_else(|| anyhow::anyhow!("провайдер {name} не подключён"))?;
                 Ok(vec![one])
             }
-            None => Ok(self.registry.iter().collect()),
+            None => {
+                let mut all: Vec<_> = self.registry.iter().collect();
+                all.sort_by_key(|p| (p.id() != ProviderId::YTMUSIC, p.id().as_str()));
+                Ok(all)
+            }
         }
     }
 
@@ -404,10 +410,13 @@ impl App {
         else {
             return Ok((Vec::new(), None));
         };
-        let page = provider
-            .catalog()
-            .playlist_tracks_page(id, Some(&cursor))
-            .await?;
+        let page = match provider.catalog().playlist_tracks_page(id, Some(&cursor)).await {
+            Ok(page) => page,
+            Err(err) => {
+                self.report_auth_after_reauth(provider, &err).await;
+                return Err(err.into());
+            }
+        };
         // Отдельного счётчика fetched в кэше наружу не выставлено —
         // берём текущий размер сохранённого среза: append дописывает в
         // его конец, так что это и есть число уже подтянутых треков.
@@ -710,7 +719,11 @@ impl App {
         let key = provider.unwrap_or("all").to_owned();
         let mut guard = self.home_cache.lock().await;
         if let Some(cached) = guard.as_ref() {
-            if !refresh && cached.key == key && cached.at.elapsed().as_secs() < HOME_TTL_SECS {
+            if !refresh
+                && !cached.stale
+                && cached.key == key
+                && cached.at.elapsed().as_secs() < HOME_TTL_SECS
+            {
                 return Ok(cached.page.clone());
             }
         }
@@ -773,7 +786,14 @@ impl App {
             cursors.insert(id.clone(), (owner, raw));
             page.next = Some(id);
         }
-        *guard = Some(HomeCache { key, at: Instant::now(), page: page.clone(), cursors, next_cursor });
+        *guard = Some(HomeCache {
+            key,
+            at: Instant::now(),
+            stale: false,
+            page: page.clone(),
+            cursors,
+            next_cursor,
+        });
         Ok(page)
     }
 
@@ -890,8 +910,9 @@ impl App {
                 }
                 tracing::debug!(provider = %provider.id(), "радио не поддерживается — конечное воспроизведение");
                 *radio = None;
-                // Фолбэк под тем же замком: новый PlayRadio или явная
-                // замена подождут за ним; inner замок радио не берёт.
+                // Отпускаем замок радио ДО play_track_inner/yt-dlp, иначе watcher
+                // и любые команды смены очереди зависают на весь резолв (до 60с).
+                drop(radio);
                 return self.play_track_inner(seed).await;
             }
             Err(err) => {
@@ -1077,28 +1098,25 @@ impl App {
                 }
             })
             .await;
-        if !accepted.is_empty() {
-            if let Err(err) = self.with_cache(|c| c.put_tracks(&accepted)) {
-                // Страница не закэшировалась — в очередь её не
-                // дописываем: видимые треки обязаны быть
-                // кэш-обеспеченными. Сессию помечаем исчерпанной и
-                // гасим in-flight (без retry-цикла), только если она
-                // всё ещё наша.
-                tracing::warn!(%err, "кэширование страницы радио не удалось — автодополнение остановлено");
-                if let Some(session) = radio.as_mut().filter(|s| s.generation == generation) {
-                    session.exhausted = true;
-                    session.refill_in_flight = false;
-                }
-                return;
+        if accepted.is_empty() {
+            // Все треки страницы уже были в очереди: без исчерпания сессии
+            // вахтёр каждую секунду запускал бы бесконечный refill.
+            session.exhausted = true;
+            session.refill_in_flight = false;
+            return;
+        }
+        if let Err(err) = self.with_cache(|c| c.put_tracks(&accepted)) {
+            tracing::warn!(%err, "кэширование страницы радио не удалось — автодополнение остановлено");
+            if let Some(session) = radio.as_mut().filter(|s| s.generation == generation) {
+                session.exhausted = true;
+                session.refill_in_flight = false;
             }
+            return;
         }
         let (len, index) = self
             .player
             .with_queue(|q| {
                 for track in accepted {
-                    // После кэширования очередь могла измениться
-                    // (QueueAppend): дубль-проверка — атомарно с
-                    // вставкой, под тем же замком.
                     if q.find_index(&track.id).is_some() {
                         continue;
                     }
@@ -1189,9 +1207,9 @@ impl App {
                 let mut guard = self.home_cache.lock().await;
                 if let Some(cache) = guard.as_mut() {
                     if cache.key == "all" || cache.key == id.provider.as_str() {
-                        // Нумерация сохраняется: старый hN не должен
-                        // адресовать страницу новой ленты после оценки.
-                        cache.at = Instant::now() - Duration::from_secs(HOME_TTL_SECS);
+                        // Явный флаг stale вместо `Instant::now() - Duration`,
+                        // который паникует на Linux при uptime < 10 минут.
+                        cache.stale = true;
                         cache.page.next = None;
                         cache.cursors.clear();
                     }

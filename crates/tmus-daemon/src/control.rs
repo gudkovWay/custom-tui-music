@@ -29,6 +29,12 @@ const LIVENESS_TIMEOUT: Duration = Duration::from_millis(500);
 /// содержимое библиотеки аккаунта — читать его может только хозяин.
 const SOCKET_MODE: u32 = 0o600;
 
+/// Максимальный размер одного входящего кадра JSON (2 МиБ) — защита от OOM
+/// при битом/бесконечном потоке без `\n`.
+const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CONNECTIONS: usize = 64;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub async fn run(app: Arc<App>) -> anyhow::Result<()> {
     let sock_path = app.paths().control_socket().clone();
 
@@ -38,7 +44,9 @@ pub async fn run(app: Arc<App>) -> anyhow::Result<()> {
     // отвечает: живой второй демон означает, что стартовать нельзя — два
     // демона на один mpv дали бы два потока событий и непредсказуемое
     // поведение для человека.
-    if sock_path.exists() {
+    // `symlink_metadata` вместо `exists()`: ловит и битые симлинки, которые
+    // иначе роняли бы `bind` с `EADDRINUSE`.
+    if tokio::fs::symlink_metadata(&sock_path).await.is_ok() {
         if socket_is_alive(&sock_path).await {
             bail!(
                 "control socket {} уже обслуживается другим демоном tmusd",
@@ -53,19 +61,20 @@ pub async fn run(app: Arc<App>) -> anyhow::Result<()> {
     let listener = UnixListener::bind(&sock_path)
         .with_context(|| format!("не удалось открыть control-сокет {}", sock_path.display()))?;
 
-    // Режим выставляем на уже созданный файл: bind() создаёт сокет с
-    // правами процесса (обычно 0755), и между bind и chmod никто
-    // подключиться по пути всё равно не может содержательнее, чем
-    // соединиться и молчать.
     tokio::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(SOCKET_MODE)).await?;
 
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
         match listener.accept().await {
             Ok((stream, _addr)) => {
-                // Ошибка одного клиента не должна ронять сервер и других
-                // клиентов — потому каждый в отдельной задаче.
+                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                    tracing::warn!("достигнут лимит control-подключений ({MAX_CONNECTIONS})");
+                    drop(stream);
+                    continue;
+                };
                 let app = app.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(err) = handle_conn(app, stream).await {
                         tracing::warn!("control-клиент отключился с ошибкой: {err:#}");
                     }
@@ -95,125 +104,148 @@ async fn socket_is_alive(path: &Path) -> bool {
     .is_ok_and(|connected| connected.is_ok())
 }
 
+/// Прочитать одну строку до `\n` с жёстким лимитом длины, чтобы один
+/// клиент без перевода строки не смог довести процесс до OOM.
+async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> anyhow::Result<Option<String>> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total + take > MAX_FRAME_BYTES {
+                bail!("кадр превышает лимит {MAX_FRAME_BYTES} байт");
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if total + len > MAX_FRAME_BYTES {
+            bail!("кадр превышает лимит {MAX_FRAME_BYTES} байт");
+        }
+        buf.extend_from_slice(available);
+        total += len;
+        reader.consume(len);
+    }
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8(std::mem::take(buf))?))
+}
+
 async fn handle_conn(app: Arc<App>, stream: UnixStream) -> anyhow::Result<()> {
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
-    let mut events = app.subscribe();
-
-    // После `subscribe` соединение становится односторонним: клиент
-    // события только читает, входящие строки игнорируются.
-    let mut subscribed = false;
+    let mut reader = BufReader::new(reader);
+    let mut raw_buf = Vec::new();
+    // Подписываемся на шину только после явного `Cmd::Subscribe`, не на
+    // каждое короткое CLI-соединение.
+    let mut events: Option<tokio::sync::broadcast::Receiver<Event>> = None;
 
     loop {
-        tokio::select! {
-            line = lines.next_line(), if !subscribed => {
-                match line {
-                    Ok(Some(line)) => {
-                        let request = serde_json::from_str::<Request>(&line);
-                        match request {
-                            Ok(request) => {
-                                if matches!(request.cmd, Cmd::Subscribe) {
-                                    // Сначала подтверждение, потом снимок:
-                                    // клиент по `ok` знает, что поток пошёл.
+        if let Some(rx) = events.as_mut() {
+            tokio::select! {
+                // Следим за EOF со стороны клиента даже в режиме подписки,
+                // чтобы мёртвые подписчики освобождались немедленно.
+                eof = read_bounded_line(&mut reader, &mut raw_buf) => {
+                    match eof {
+                        Ok(None) => return Ok(()),
+                        Ok(Some(_)) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                event = rx.recv() => {
+                    match event {
+                        Ok(event) => send(&mut writer, &Frame::Event(event)).await?,
+                        Err(RecvError::Lagged(skipped)) => {
+                            tracing::warn!("подписчик control-сокета отстал на {skipped} событий");
+                            let state = app.player().state().await;
+                            send(&mut writer, &Frame::Event(Event::StateChanged { state })).await?;
+                        }
+                        Err(RecvError::Closed) => return Ok(()),
+                    }
+                }
+            }
+            continue;
+        }
+
+        match read_bounded_line(&mut reader, &mut raw_buf).await? {
+            Some(line) => {
+                let request = serde_json::from_str::<Request>(&line);
+                match request {
+                    Ok(request) => {
+                        if matches!(request.cmd, Cmd::Subscribe) {
+                            events = Some(app.subscribe());
+                            send(&mut writer, &Response::Ok {
+                                id: request.id,
+                                ok: Payload::Ack(Ack::default()),
+                            })
+                            .await?;
+                            let state = app.player().state().await;
+                            send(&mut writer, &Frame::Event(Event::StateChanged { state })).await?;
+                        } else {
+                            let shutdown = matches!(request.cmd, Cmd::Shutdown);
+                            match app.handle(request.cmd).await {
+                                Ok(payload) => {
                                     send(&mut writer, &Response::Ok {
                                         id: request.id,
-                                        ok: Payload::Ack(Ack::default()),
-                                    }).await?;
-                                    // Первый снимок обязателен: без него
-                                    // виджет стоял бы пустым до первой
-                                    // смены трека.
-                                    let state = app.player().state().await;
-                                    send(&mut writer, &Frame::Event(Event::StateChanged { state })).await?;
-                                    subscribed = true;
-                                } else {
-                                    // Решение «гаситься» принимается по
-                                    // КОМАНДЕ, а не по ответу: `Shutdown`
-                                    // отдаёт такой же `Payload::Ack`, как
-                                    // `play`, `pause` и половина остальных
-                                    // команд. Проверка по ответу гасила
-                                    // демон на первом же `tmus play` —
-                                    // замерено на стенде.
-                                    let shutdown =
-                                        matches!(request.cmd, Cmd::Shutdown);
-                                    match app.handle(request.cmd).await {
-                                        Ok(payload) => {
-                                            send(&mut writer, &Response::Ok {
-                                                id: request.id,
-                                                ok: payload,
-                                            }).await?;
-                                            // Ответ уже выдавлен в сокет
-                                            // (`write_all` + `flush`), иначе
-                                            // `tmus stop` всегда ругался бы
-                                            // на обрыв.
-                                            if shutdown {
-                                                tracing::info!(
-                                                    "shutdown по команде control-сокета"
-                                                );
-                                                // Гасит `main`: он снимает
-                                                // файл сокета и убивает mpv.
-                                                // `std::process::exit` здесь
-                                                // обходил бы обе очистки.
-                                                app.request_shutdown();
-                                                return Ok(());
-                                            }
-                                        }
-                                        Err(err) => {
-                                            send(&mut writer, &Response::Err {
-                                                id: request.id,
-                                                err: err.to_string(),
-                                            }).await?;
-                                        }
+                                        ok: payload,
+                                    })
+                                    .await?;
+                                    if shutdown {
+                                        tracing::info!("shutdown по команде control-сокета");
+                                        app.request_shutdown();
+                                        return Ok(());
                                     }
                                 }
-                            }
-                            Err(err) => {
-                                // Одна опечатка в скрипте не должна
-                                // выкидывать клиента: отвечаем и читаем
-                                // дальше. `id: 0` — у мусорного кадра нет
-                                // достоверного id, а 0 зарезервирован.
-                                send(&mut writer, &Response::Err {
-                                    id: 0,
-                                    err: format!("неразобранный кадр: {err}"),
-                                }).await?;
+                                Err(err) => {
+                                    send(&mut writer, &Response::Err {
+                                        id: request.id,
+                                        err: err.to_string(),
+                                    })
+                                    .await?;
+                                }
                             }
                         }
                     }
-                    // Клиент закрыл соединение — уходим.
-                    Ok(None) => return Ok(()),
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            event = events.recv(), if subscribed => {
-                match event {
-                    Ok(event) => send(&mut writer, &Frame::Event(event)).await?,
-                    Err(RecvError::Lagged(skipped)) => {
-                        // Отставание — почти всегда потерянные `Position`,
-                        // из-за них рвать подписку нельзя. Полный снимок
-                        // восстанавливает картину целиком.
-                        tracing::warn!("подписчик control-сокета отстал на {skipped} событий");
-                        let state = app.player().state().await;
-                        send(&mut writer, &Frame::Event(Event::StateChanged { state })).await?;
-                    }
-                    Err(RecvError::Closed) => {
-                        // Шина событий умерла — значит умирает и демон.
-                        return Ok(());
+                    Err(err) => {
+                        send(&mut writer, &Response::Err {
+                            id: 0,
+                            err: format!("неразобранный кадр: {err}"),
+                        })
+                        .await?;
                     }
                 }
             }
+            None => return Ok(()),
         }
     }
 }
 
-/// Записать значение одним кадром: строка JSON + `\n`. Перевод строки
-/// внутри JSON не появляется никогда — `serde_json::to_string` его не даёт.
+/// Записать значение одним кадром: строка JSON + `\n` с таймаутом,
+/// чтобы зависший клиент не держал задачу вечно.
 async fn send<T: Serialize>(
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     value: &T,
 ) -> anyhow::Result<()> {
     let mut line = serde_json::to_string(value)?;
     line.push('\n');
-    writer.write_all(line.as_bytes()).await?;
-    writer.flush().await?;
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        writer.write_all(line.as_bytes()).await?;
+        writer.flush().await?;
+        Ok::<_, std::io::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("таймаут записи в control-сокет"))??;
     Ok(())
 }
 

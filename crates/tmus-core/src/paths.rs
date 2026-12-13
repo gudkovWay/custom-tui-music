@@ -30,9 +30,9 @@ impl Paths {
     pub fn resolve() -> Result<Self> {
         let dirs = directories::BaseDirs::new().ok_or(CoreError::NoHome)?;
         let runtime_dir = dirs.runtime_dir().map(Path::to_path_buf).unwrap_or_else(|| {
-            let who = std::env::var("USER")
-                .or_else(|_| std::env::var("LOGNAME"))
-                .unwrap_or_else(|_| "nobody".to_owned());
+            // Безопасный fallback без path traversal из USER/LOGNAME:
+            // используем числовой UID процесса на Unix или очищенное имя.
+            let who = fallback_user_tag();
             PathBuf::from(format!("/tmp/{APP}-{who}"))
         });
 
@@ -137,7 +137,30 @@ impl Paths {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::create_dir_all(self.audio_dir())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(
+                &self.runtime_dir,
+                std::fs::Permissions::from_mode(0o700),
+            );
+        }
         Ok(())
+    }
+}
+
+fn fallback_user_tag() -> String {
+    let raw = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "nobody".to_owned());
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if clean.is_empty() {
+        format!("pid-{}", std::process::id())
+    } else {
+        clean
     }
 }
 

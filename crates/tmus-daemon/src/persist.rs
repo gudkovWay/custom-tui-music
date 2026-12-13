@@ -62,13 +62,34 @@ pub async fn flush_now(app: &App) -> anyhow::Result<()> {
         equalizer: Some(app.player().equalizer().await),
     };
     let file = queue_file(app.paths());
-    let tmp = file.with_extension("json.tmp");
-    std::fs::create_dir_all(app.paths().state_dir())?;
-    std::fs::write(
-        &tmp,
-        serde_json::to_vec(&state).map_err(|err| std::io::Error::other(err.to_string()))?,
-    )?;
-    std::fs::rename(&tmp, &file)?;
+    let state_dir = app.paths().state_dir().to_path_buf();
+    let bytes = serde_json::to_vec(&state).map_err(|err| std::io::Error::other(err.to_string()))?;
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        use std::io::Write as _;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        std::fs::create_dir_all(&state_dir)?;
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = state_dir.join(format!("queue.{}.{seq}.tmp", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::rename(&tmp, &file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    })
+    .await??;
     Ok(())
 }
 
@@ -78,14 +99,16 @@ pub async fn flush_now(app: &App) -> anyhow::Result<()> {
 pub async fn run(app: Arc<App>) {
     let mut events = app.subscribe();
     let mut dirty = false;
-    // Последняя записанная пара (громкость, эквалайзер). `None` — ещё
-    // не видели ни одного StateChanged: первый инициализирует `last`
-    // без выставки dirty, иначе каждый старт демона делал бы лишнюю
-    // запись даже без единого изменения. StateChanged идёт и на смену
-    // трека, и на паузу — писать из-за них нечего, сравнение до
-    // выставки dirty отсеивает шум; Position каждую секунду сюда не
-    // попадает вовсе.
-    let mut last: Option<(f64, EqState)> = None;
+    // Инициализируем снимок из текущего состояния до цикла, чтобы ПЕРВОЕ
+    // изменение громкости/EQ/loop/shuffle не терялось и `Cmd::SetLoop`
+    // гарантированно персистился.
+    let initial = app.player().state().await;
+    let mut last = (
+        initial.volume,
+        initial.equalizer,
+        initial.loop_mode,
+        initial.shuffle,
+    );
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -93,26 +116,26 @@ pub async fn run(app: Arc<App>) {
             event = events.recv() => match event {
                 Ok(Event::QueueChanged { .. } | Event::TrackChanged { .. }) => dirty = true,
                 Ok(Event::StateChanged { state }) => {
-                    let now = (state.volume, state.equalizer.clone());
-                    match &last {
-                        None => last = Some(now),
-                        Some(prev) if *prev != now => {
-                            last = Some(now);
-                            dirty = true;
-                        }
-                        Some(_) => {}
+                    let now = (
+                        state.volume,
+                        state.equalizer.clone(),
+                        state.loop_mode,
+                        state.shuffle,
+                    );
+                    if last != now {
+                        last = now;
+                        dirty = true;
                     }
                 }
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => dirty = true,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             },
             _ = tick.tick() => {
                 if dirty {
-                    dirty = false;
-                    // Ошибка записи не валит демон: очередь дороже
-                    // пережить, чем уронить воспроизведение.
-                    if let Err(err) = flush_now(&app).await {
-                        tracing::warn!(%err, "очередь не записалась");
+                    match flush_now(&app).await {
+                        Ok(()) => dirty = false,
+                        Err(err) => tracing::warn!(%err, "очередь не записалась"),
                     }
                 }
             }
@@ -144,8 +167,8 @@ pub async fn restore(app: &App) {
         .await;
     // Громкость и эквалайзер применяются после очереди и НЕ валят старт:
     // битое сохранённое значение не должно стоить человеку музыки.
-    if let Some(volume) = state.volume {
-        if let Err(err) = app.player().set_volume(volume).await {
+    if let Some(volume) = state.volume.filter(|v| v.is_finite()) {
+        if let Err(err) = app.player().set_volume(volume.clamp(0.0, 100.0)).await {
             tracing::warn!(%err, "сохранённая громкость не применилась");
         }
     }

@@ -17,7 +17,8 @@ use anyhow::Context as _;
 use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
 use tmus_core::model::{PlaybackStatus, Track, TrackId};
 use tmus_core::protocol::{Cmd, Event, Payload};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::watch;
 
 /// Имя переменной окружения с Application ID. Его надо завести руками
 /// в Discord Developer Portal (discord.com/developers/applications):
@@ -36,6 +37,7 @@ const RECONNECT_MAX: Duration = Duration::from_secs(60);
 
 /// Снимок presence, готовый к отправке. Чистые данные — без клиента,
 /// чтобы таймстампы и отсутствие пустых полей проверялись тестами.
+#[derive(Clone)]
 struct PresenceData {
     details: String,
     state: Option<String>,
@@ -104,6 +106,7 @@ impl UpdateGate {
 }
 
 /// Задание для потока с Discord-клиентом.
+#[derive(Clone)]
 enum Op {
     Set(PresenceData),
     Clear,
@@ -132,40 +135,54 @@ pub async fn run(app: Arc<crate::app::App>) -> anyhow::Result<()> {
         })?,
     };
 
-    // Канал без границ: отправитель — асинхронная задача, приёмник —
-    // блокирующий поток. Переполнение невозможно по построению:
-    // события приходят только на смену трека и статуса.
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    // `watch::channel` хранит только последнее актуальное состояние:
+    // при выключенном Discord память не растёт, а при переподключении
+    // уходит один свежий presence вместо шторма устаревших.
+    let (tx, rx) = watch::channel(Op::Clear);
     std::thread::Builder::new()
         .name("tmus-discord".to_owned())
         .spawn(move || ipc_loop(app_id, rx))?;
 
     let mut events = app.subscribe();
     let mut gate = UpdateGate::default();
-    while let Ok(ev) = events.recv().await {
-        // `Position` приходит ежесекундно и для presence бесполезен:
-        // прогресс Discord рисует сам по таймстампам.
-        if !matches!(ev, Event::TrackChanged { .. } | Event::StateChanged { .. }) {
-            continue;
-        }
-        let Ok(Payload::State(st)) = app.handle(Cmd::State).await else {
-            continue;
+    let mut cleared = true;
+    loop {
+        let st = match events.recv().await {
+            Ok(Event::StateChanged { state }) => state,
+            Ok(Event::TrackChanged { .. }) => match app.handle(Cmd::State).await {
+                Ok(Payload::State(st)) => st,
+                _ => continue,
+            },
+            Ok(_) => continue,
+            Err(RecvError::Lagged(skipped)) => {
+                tracing::debug!(skipped, "Discord RPC пропустил события, догоняю снимком");
+                match app.handle(Cmd::State).await {
+                    Ok(Payload::State(st)) => st,
+                    _ => continue,
+                }
+            }
+            Err(RecvError::Closed) => break,
         };
-        // На паузе и остановке presence очищается: зависший трек врал
-        // бы друзьям, что трек играет, целыми часами.
         let Some(track) = st.track else {
             gate.reset();
-            let _ = tx.send(Op::Clear);
+            if !cleared {
+                cleared = true;
+                let _ = tx.send(Op::Clear);
+            }
             continue;
         };
         if st.status != PlaybackStatus::Playing {
             gate.reset();
-            let _ = tx.send(Op::Clear);
+            if !cleared {
+                cleared = true;
+                let _ = tx.send(Op::Clear);
+            }
             continue;
         }
         if !gate.allows(Some(&track.id), Instant::now()) {
             continue;
         }
+        cleared = false;
         let position = st.position.unwrap_or_default();
         let _ = tx.send(Op::Set(presence_for(&track, position, st.duration, now_ms())));
     }
@@ -173,12 +190,17 @@ pub async fn run(app: Arc<crate::app::App>) -> anyhow::Result<()> {
 }
 
 /// Владеет клиентом и переподключается молча. Живёт в отдельном
-/// потоке, поэтому `blocking_recv` и синхронный сон здесь законны.
-fn ipc_loop(app_id: String, mut rx: UnboundedReceiver<Op>) {
+/// потоке, поэтому синхронный сон и `watch::Receiver` здесь законны.
+fn ipc_loop(app_id: String, mut rx: watch::Receiver<Op>) {
     let mut backoff = RECONNECT_MIN;
     let mut client: Option<DiscordIpcClient> = None;
     loop {
         if client.is_none() {
+            if !rx.has_changed().unwrap_or(false) && matches!(*rx.borrow(), Op::Clear) {
+                if !wait_watch_change(&mut rx) {
+                    return;
+                }
+            }
             match connect(&app_id) {
                 Ok(c) => {
                     client = Some(c);
@@ -194,9 +216,7 @@ fn ipc_loop(app_id: String, mut rx: UnboundedReceiver<Op>) {
                 }
             }
         }
-        let Some(op) = rx.blocking_recv() else {
-            return;
-        };
+        let op = rx.borrow_and_update().clone();
         let Some(c) = client.as_mut() else {
             continue;
         };
@@ -205,12 +225,23 @@ fn ipc_loop(app_id: String, mut rx: UnboundedReceiver<Op>) {
             Op::Clear => c.clear_activity().map(|_| ()),
         };
         if let Err(e) = result {
-            // Discord перезапустили или сокет умер: молча перепод-
-            // ключаемся в начале цикла с растущей паузой.
             tracing::debug!("обновление presence не прошло: {e}");
             client = None;
+            continue;
+        }
+        if !wait_watch_change(&mut rx) {
+            return;
         }
     }
+}
+
+fn wait_watch_change(rx: &mut watch::Receiver<Op>) -> bool {
+    // В выделенном системном потоке ждём следующего изменения канала.
+    let rt = match tokio::runtime::Builder::new_current_thread().build() {
+        Ok(rt) => rt,
+        Err(_) => return false,
+    };
+    rt.block_on(rx.changed()).is_ok()
 }
 
 fn connect(app_id: &str) -> anyhow::Result<DiscordIpcClient> {

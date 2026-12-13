@@ -40,6 +40,9 @@ fn icon_for(status: PlaybackStatus) -> &'static str {
 /// `delta` (прокрутка вниз по спецификации SNI у нас — вверх) повышает.
 /// Результат зажат в 0..=100: плеер объём вне диапазона не примет.
 fn volume_after_scroll(current: f64, delta: i32) -> f64 {
+    if delta == 0 {
+        return current.clamp(0.0, 100.0);
+    }
     let step = if delta < 0 { 5.0 } else { -5.0 };
     (current + step).clamp(0.0, 100.0)
 }
@@ -66,6 +69,7 @@ fn tooltip_body_for(track: Option<&Track>) -> String {
 
 /// Изменяемая часть свойств SNI. Отдельно от интерфейса, чтобы поток
 /// событий менял её под коротким `Mutex`, не трогая D-Bus.
+#[derive(PartialEq, Eq)]
 struct SniState {
     title: String,
     icon: &'static str,
@@ -86,14 +90,16 @@ impl SniState {
 
 struct Sni {
     app: Arc<crate::app::App>,
-    state: Mutex<SniState>,
+    state: Arc<Mutex<SniState>>,
 }
 
 #[interface(name = "org.kde.StatusNotifierItem")]
 impl Sni {
     #[zbus(property)]
     fn category(&self) -> String {
-        "Multimedia".to_owned()
+        // По спецификации SNI допустимы только ApplicationStatus /
+        // Communications / SystemServices / Hardware.
+        "ApplicationStatus".to_owned()
     }
 
     #[zbus(property)]
@@ -103,7 +109,7 @@ impl Sni {
 
     #[zbus(property)]
     fn title(&self) -> String {
-        self.state.lock().expect("state").title.clone()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).title.clone()
     }
 
     #[zbus(property)]
@@ -114,7 +120,7 @@ impl Sni {
 
     #[zbus(property)]
     fn icon_name(&self) -> String {
-        self.state.lock().expect("state").icon.to_owned()
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).icon.to_owned()
     }
 
     // Меню не делаем: иначе хосты перехватывают левый клик под меню
@@ -128,7 +134,7 @@ impl Sni {
     /// тематической иконки из темы), заголовок, тело.
     #[zbus(property)]
     fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
-        let s = self.state.lock().expect("state");
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (
             s.icon.to_owned(),
             Vec::new(),
@@ -162,7 +168,10 @@ impl Sni {
     /// Прокрутка на иконке — громкость. Текущее значение берём через
     /// протокол, а не из плеера: единственный законный источник
     /// состояния — [`App::handle`].
-    async fn scroll(&self, delta: i32, _orientation: &str) {
+    async fn scroll(&self, delta: i32, orientation: &str) {
+        if delta == 0 || orientation.eq_ignore_ascii_case("horizontal") {
+            return;
+        }
         let Ok(Payload::State(st)) = self.app.handle(Cmd::State).await else {
             return;
         };
@@ -205,52 +214,73 @@ pub async fn run(app: Arc<crate::app::App>) -> anyhow::Result<()> {
     // зарегистрирован у вочера.
     let bus_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
 
+    let initial = match app.handle(Cmd::State).await {
+        Ok(Payload::State(st)) => SniState::from_track(st.track.as_ref(), st.status),
+        _ => SniState::from_track(None, PlaybackStatus::Stopped),
+    };
+    let state = Arc::new(Mutex::new(initial));
     let sni = Sni {
         app: app.clone(),
-        state: Mutex::new(SniState::from_track(None, PlaybackStatus::Stopped)),
+        state: Arc::clone(&state),
     };
     conn.object_server().at(&ITEM_PATH, sni).await?;
     conn.request_name(bus_name.as_str()).await?;
 
     let iface: InterfaceRef<Sni> = conn.object_server().interface(&ITEM_PATH).await?;
 
-    // Поток событий: трек/статус меняют свойства и будят хосты.
-    // `Position` игнорируем сознательно: иконка, мигающая раз в секунду
-    // на смене тултипа, — баг, а не фича.
-    {
-        let app = app.clone();
-        let iface = iface.clone();
-        tokio::spawn(async move {
-            let mut rx = app.subscribe();
-            loop {
-                match rx.recv().await {
-                    Ok(Event::TrackChanged { .. }) | Ok(Event::StateChanged { .. }) => {
-                        let Ok(Payload::State(st)) = app.handle(Cmd::State).await else {
-                            continue;
-                        };
-                        {
-                            let fresh = SniState::from_track(st.track.as_ref(), st.status);
-                            let s = iface.get_mut().await;
-                            *s.state.lock().expect("state") = fresh;
-                        }
-                        // Сигналы без аргументов: хост сам перечитывает
-                        // свойства, что он закэшировал.
-                        let emitter = iface.signal_emitter();
-                        let _ = Sni::new_icon(emitter).await;
-                        let _ = Sni::new_title(emitter).await;
-                        let _ = Sni::new_tool_tip(emitter).await;
-                    }
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::debug!("трей отстал на {n} событий — догоняем снимком позже");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+    // Объединяем цикл событий и цикл регистрации в `select!`: никаких
+    // detached-задач с циклическим `Arc<App>`, а обновление `SniState` идёт
+    // напрямую под `Arc<Mutex<SniState>>` без эксклюзивного `iface.get_mut()`.
+    let events_loop = async {
+        let mut rx = app.subscribe();
+        loop {
+            let st = match rx.recv().await {
+                Ok(Event::StateChanged { state: st }) => st,
+                Ok(Event::TrackChanged { .. }) => {
+                    let Ok(Payload::State(st)) = app.handle(Cmd::State).await else {
+                        continue;
+                    };
+                    st
                 }
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::debug!("трей отстал на {n} событий — догоняю снимком");
+                    let Ok(Payload::State(st)) = app.handle(Cmd::State).await else {
+                        continue;
+                    };
+                    st
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            let fresh = SniState::from_track(st.track.as_ref(), st.status);
+            let (icon_changed, title_changed, tip_changed) = {
+                let mut cur = state.lock().unwrap_or_else(|e| e.into_inner());
+                let ic = cur.icon != fresh.icon;
+                let tc = cur.title != fresh.title;
+                let tip = ic || cur.tip_title != fresh.tip_title || cur.tip_body != fresh.tip_body;
+                if ic || tc || tip {
+                    *cur = fresh;
+                }
+                (ic, tc, tip)
+            };
+            let emitter = iface.signal_emitter();
+            if icon_changed {
+                let _ = Sni::new_icon(emitter).await;
             }
-        });
-    }
+            if title_changed {
+                let _ = Sni::new_title(emitter).await;
+            }
+            if tip_changed {
+                let _ = Sni::new_tool_tip(emitter).await;
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    };
 
-    register_loop(&conn, &bus_name).await
+    tokio::select! {
+        res = register_loop(&conn, &bus_name) => res,
+        res = events_loop => res,
+    }
 }
 
 /// Регистрация у вочера с бесконечными повторами.

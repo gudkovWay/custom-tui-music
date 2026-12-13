@@ -207,6 +207,10 @@ impl Cache {
             path: db.clone(),
             source,
         })?;
+        // busy_timeout обязан стоять ДО `journal_mode = WAL`, иначе
+        // конкурентное открытие сразу получает SQLITE_BUSY на write-lock.
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|source| CoreError::Database { path: db.clone(), source })?;
         // WAL: демон читает статистику, пока идёт запись метаданных; без
         // него читатель и писатель блокируют друг друга.
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -222,11 +226,6 @@ impl Cache {
         // Автозачекпойнт каждые 256 страниц (~1 МиБ): без него WAL растёт
         // до ~4.4 МиБ при базе 700 КиБ и в покое не усекается.
         conn.pragma_update(None, "wal_autocheckpoint", 256)
-            .map_err(|source| CoreError::Database { path: db.clone(), source })?;
-        // В базу ходят фоновый филлер и путь воспроизведения; без
-        // ожидания конкуренция вылезает человеку ошибкой SQLITE_BUSY
-        // вместо пятисекундной паузы.
-        conn.busy_timeout(Duration::from_secs(5))
             .map_err(|source| CoreError::Database { path: db.clone(), source })?;
         conn.execute_batch(SCHEMA)
             .map_err(|source| CoreError::Database { path: db.clone(), source })?;
@@ -396,24 +395,27 @@ impl Cache {
     /// Прочитать локальные записи с кэшированными метаданными.
     pub fn local_playlist_tracks(&self, playlist: &PlaylistId) -> Result<Vec<Track>> {
         let key = self.local_playlist_key(playlist)?;
+        let tx = self.transaction()?;
         let sql = format!(
             "SELECT {TRACK_COLUMNS} FROM local_playlist_tracks pt
              JOIN tracks t ON t.provider = pt.track_provider AND t.id = pt.track_id
              WHERE pt.playlist_id = ?1 ORDER BY pt.position"
         );
-        let mut stmt = self
-            .conn
-            .prepare(&sql)
+        let tracks = {
+            let mut stmt = tx.prepare(&sql).map_err(|e| self.db_error(e))?;
+            let rows = stmt
+                .query_map([key], track_from_row)
+                .map_err(|e| self.db_error(e))?;
+            collect(rows, |e| self.db_error(e))?
+        };
+        let count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM local_playlist_tracks WHERE playlist_id = ?1",
+                [key],
+                |row| row.get(0),
+            )
             .map_err(|e| self.db_error(e))?;
-        let rows = stmt
-            .query_map([key], track_from_row)
-            .map_err(|e| self.db_error(e))?;
-        let tracks = collect(rows, |e| self.db_error(e))?;
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM local_playlist_tracks WHERE playlist_id = ?1",
-            [key], |row| row.get(0),
-        ).map_err(|e| self.db_error(e))?;
-        if tracks.len() as i64 != count {
+        if i64::try_from(tracks.len()).unwrap_or(i64::MAX) != count {
             return Err(self.db_error(rusqlite::Error::InvalidParameterName(
                 "local playlist entry has no cached track metadata".into(),
             )));
@@ -538,15 +540,22 @@ impl Cache {
                     .map_err(|e| self.db_error(e))?;
             }
 
-            // Метка свежести состава: без неё кэш состава никогда не
-            // читается на счастливом пути, и каждый заход в плейлист
-            // идёт в сеть.
+            // Метка свежести состава: при полной замене сбрасываем
+            // устаревший курсор продолжения и фиксируем фактическое число
+            // загруженных треков, чтобы старый курсор не дописывал дубли.
             tx.execute(
-                "INSERT INTO playlist_sync (provider, playlist, updated_at)
-                 VALUES (?1, ?2, ?3)
+                "INSERT INTO playlist_sync (provider, playlist, updated_at, continuation, fetched)
+                 VALUES (?1, ?2, ?3, NULL, ?4)
                  ON CONFLICT (provider, playlist) DO UPDATE SET
-                     updated_at = excluded.updated_at",
-                params![playlist.provider.as_str(), playlist.id.as_str(), updated_at],
+                     updated_at = excluded.updated_at,
+                     continuation = NULL,
+                     fetched = excluded.fetched",
+                params![
+                    playlist.provider.as_str(),
+                    playlist.id.as_str(),
+                    updated_at,
+                    i64::try_from(tracks.len()).unwrap_or(i64::MAX),
+                ],
             )
             .map_err(|e| self.db_error(e))?;
         }
@@ -851,15 +860,16 @@ impl Cache {
         })? {
             // Старый загрузчик принимал HLS-плейлисты за готовое аудио.
             // Удаляем только такой файл: следующий резолв вернётся в сеть.
-            std::fs::remove_file(&path).map_err(|source| CoreError::Cache {
-                path: path.clone(),
-                source,
-            })?;
+            if let Err(source) = std::fs::remove_file(&path) {
+                if source.kind() != io::ErrorKind::NotFound {
+                    return Err(CoreError::Cache { path, source });
+                }
+            }
             self.forget_audio(id.provider.as_str(), &id.id)?;
             return Ok(None);
         }
 
-        if now_secs() - accessed_at >= ACCESS_TOUCH_INTERVAL_SECS {
+        if now_secs().saturating_sub(accessed_at) >= ACCESS_TOUCH_INTERVAL_SECS {
             self.conn
                 .execute(
                     "UPDATE audio SET accessed_at = ?3 WHERE provider = ?1 AND id = ?2",
@@ -896,6 +906,16 @@ impl Cache {
             source: io::Error::new(io::ErrorKind::InvalidData, "путь кэша не в UTF-8"),
         })?;
 
+        let prev_path: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT path FROM audio WHERE provider = ?1 AND id = ?2",
+                params![id.provider.as_str(), id.id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| self.db_error(e))?;
+
         self.conn
             .execute(
                 AUDIO_UPSERT,
@@ -909,6 +929,14 @@ impl Cache {
                 ],
             )
             .map_err(|e| self.db_error(e))?;
+        // Если расширение/путь трека сменились (например .webm -> .m4a),
+        // удаляем прежний файл, чтобы он не стал неучтённым сиротой на диске.
+        if let Some(prev) = prev_path {
+            let prev = PathBuf::from(prev);
+            if prev != path && prev.starts_with(self.paths.audio_dir()) {
+                let _ = std::fs::remove_file(&prev);
+            }
+        }
         Ok(())
     }
 
@@ -1005,31 +1033,49 @@ impl Cache {
         let victims: Vec<Victim> = collect(rows, |e| self.db_error(e))?;
         drop(stmt);
 
+        let audio_root = self.paths.audio_dir();
         let mut freed = 0_u64;
         for victim in victims {
             if remaining <= limit {
                 break;
             }
-            match std::fs::metadata(&victim.path) {
-                Ok(meta) => {
-                    std::fs::remove_file(&victim.path).map_err(|source| CoreError::Cache {
-                        path: victim.path.clone(),
-                        source,
-                    })?;
-                    freed += meta.len();
-                }
-                // Файла нет — не ошибка, но запись всё равно уходит:
-                // иначе она снова и снова попадала бы в кандидаты.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(source) => {
-                    return Err(CoreError::Cache {
-                        path: victim.path,
-                        source,
-                    });
+            // Сначала атомарно удаляем строку с условием `pinned = 0`, чтобы
+            // конкурентный `set_pinned(..., true)` защитил файл от удаления.
+            let deleted = self
+                .conn
+                .execute(
+                    "DELETE FROM audio WHERE provider = ?1 AND id = ?2 AND pinned = 0",
+                    params![&victim.provider, &victim.id],
+                )
+                .map_err(|e| self.db_error(e))?;
+            if deleted == 0 {
+                continue;
+            }
+            if victim.path.starts_with(&audio_root) {
+                match std::fs::metadata(&victim.path) {
+                    Ok(meta) => {
+                        match std::fs::remove_file(&victim.path) {
+                            Ok(()) => freed = freed.saturating_add(meta.len()),
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(source) => {
+                                return Err(CoreError::Cache {
+                                    path: victim.path.clone(),
+                                    source,
+                                });
+                            }
+                        }
+                    }
+                    // Файла нет — не ошибка, запись уже удалена выше.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(CoreError::Cache {
+                            path: victim.path,
+                            source,
+                        });
+                    }
                 }
             }
-            self.forget_audio(&victim.provider, &victim.id)?;
-            remaining -= victim.bytes;
+            remaining = remaining.saturating_sub(victim.bytes.max(0));
         }
         Ok(freed)
     }
@@ -1202,36 +1248,29 @@ fn provider_from_db(name: &str) -> rusqlite::Result<ProviderId> {
 /// serde-представлением [`Rating`] (`snake_case`): вторая таблица
 /// констант рядом с ним разошлась бы молча.
 fn rating_kind(rating: Rating) -> &'static str {
-    match rating {
-        Rating::None => "none",
-        Rating::Liked => "liked",
-        Rating::Disliked => "disliked",
-    }
+    rating.as_str()
 }
 
-/// Обратное [`rating_kind`]. Незнакомая строка — не паника: база общая
-/// для версий программы, и чтение старой/чужой записи не должно валить
-/// демон.
 fn rating_from_kind(kind: &str) -> Option<Rating> {
-    match kind {
-        "none" => Some(Rating::None),
-        "liked" => Some(Rating::Liked),
-        "disliked" => Some(Rating::Disliked),
-        _ => None,
-    }
+    Rating::from_str_name(kind)
 }
 
-/// Оставить в имени только `[A-Za-z0-9_-]`, остальное заменить на `_`.
-///
-/// Точка тоже заменяется — поэтому `..` в имени не собирается, и выйти из
-/// каталога кэша через id или расширение невозможно.
+/// Оставить в имени только `[A-Za-z0-9_-]`, остальное заменить на `_`,
+/// и ограничить длину под безопасный предел имени файла Linux.
 fn sanitize(part: &str) -> String {
-    part.chars()
+    let cleaned: String = part
+        .chars()
+        .take(128)
         .map(|c| match c {
             'A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '-' => c,
             _ => '_',
         })
-        .collect()
+        .collect();
+    if cleaned.is_empty() {
+        "_".to_owned()
+    } else {
+        cleaned
+    }
 }
 
 /// Секунды эпохи для `updated_at`/`accessed_at`. Целое, а не строка: по

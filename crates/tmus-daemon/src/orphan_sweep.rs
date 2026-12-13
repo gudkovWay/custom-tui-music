@@ -29,11 +29,18 @@
 /// с нашим сокетом. Выделена отдельно, чтобы тестировать без /proc и без
 /// реальных процессов.
 fn is_tmus_mpv_orphan(cmdline: &[u8], cgroup: &str, own: &str, ipc_arg: &str) -> bool {
-    // cmdline NUL-разделён; аргумент ищем целиком по всему массиву байт:
-    // подстрока одного лишь имени сокета ловила бы чужие рантаймы.
-    let ours = cmdline
-        .windows(ipc_arg.len())
-        .any(|w| w == ipc_arg.as_bytes());
+    // Точное совпадение NUL-разделённого аргумента и имени бинаря mpv:
+    // исключает совпадение по префиксу (`tmus-mpv.sock.2`) и сторонние
+    // процессы вроде `grep` или редакторов с путём сокета в argv.
+    let mut args = cmdline.split(|&b| b == 0).filter(|a| !a.is_empty());
+    let Some(argv0) = args.next() else {
+        return false;
+    };
+    let exe_name = argv0.rsplit(|&b| b == b'/').next().unwrap_or(argv0);
+    if exe_name != b"mpv" {
+        return false;
+    }
+    let ours = args.any(|arg| arg == ipc_arg.as_bytes());
     ours && cgroup != own
 }
 
@@ -78,18 +85,44 @@ pub fn sweep_orphan_mpv(socket: &std::path::Path) {
     }
 
     let mut killed = 0u32;
-    for pid in &orphans {
+    let mut sent = Vec::new();
+    for &pid in &orphans {
+        let Ok(raw_pid) = i32::try_from(pid) else { continue };
+        if raw_pid <= 0 {
+            continue;
+        }
         // SIGTERM — вежливая просьба уйти; mpv на неё корректно завершается.
-        unsafe {
-            libc::kill(*pid as i32, libc::SIGTERM);
+        let rc = unsafe { libc::kill(raw_pid, libc::SIGTERM) };
+        if rc == 0 {
+            sent.push((pid, raw_pid));
         }
     }
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    for pid in &orphans {
-        if std::fs::metadata(format!("/proc/{pid}")).is_ok() {
-            // Всё ещё жив после TERM — добиваем.
+    if sent.is_empty() {
+        return;
+    }
+    // Ждём выхода шагами по 50 мс до 2 с вместо безусловного сна 2 с.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        let any_alive = sent.iter().any(|(pid, _)| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .ok()
+                .zip(std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok())
+                .is_some_and(|(cmd, cg)| is_tmus_mpv_orphan(&cmd, cg.trim_end(), own_cgroup, &ipc_arg))
+        });
+        if !any_alive {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for (pid, raw_pid) in &sent {
+        // Перед SIGKILL повторно проверяем cmdline/cgroup против переиспользования PID.
+        let still_ours = std::fs::read(format!("/proc/{pid}/cmdline"))
+            .ok()
+            .zip(std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok())
+            .is_some_and(|(cmd, cg)| is_tmus_mpv_orphan(&cmd, cg.trim_end(), own_cgroup, &ipc_arg));
+        if still_ours {
             unsafe {
-                libc::kill(*pid as i32, libc::SIGKILL);
+                libc::kill(*raw_pid, libc::SIGKILL);
             }
         }
         killed += 1;

@@ -154,8 +154,9 @@ async fn main() -> anyhow::Result<()> {
     {
         let app = app.clone();
         tasks.spawn(async move {
-            if let Err(err) = control::run(app).await {
-                tracing::error!(%err, "control-socket остановился");
+            if let Err(err) = control::run(app.clone()).await {
+                tracing::error!(%err, "control-socket остановился — инициирую остановку демона");
+                app.request_shutdown();
             }
         });
     }
@@ -267,9 +268,13 @@ fn provider_cookies(config: &Config, id: &str) -> tmus_core::Result<tmus_core::c
 
 #[cfg(unix)]
 async fn terminate() {
-    if let Ok(mut signal) =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-    {
-        signal.recv().await;
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut signal) => {
+            signal.recv().await;
+        }
+        Err(err) => {
+            tracing::warn!(%err, "не удалось подписаться на SIGTERM");
+            std::future::pending::<()>().await;
+        }
     }
 }

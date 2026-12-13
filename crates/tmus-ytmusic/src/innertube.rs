@@ -237,11 +237,15 @@ impl InnerTube {
     pub async fn browse_pages(&self, browse_id: &str) -> Result<Vec<Value>> {
         let (first, mut token) = self.browse_first(browse_id).await?;
         let mut pages = vec![first];
+        let mut seen = std::collections::HashSet::new();
 
         while pages.len() < MAX_PAGES {
             let Some(current) = token.take() else {
                 break;
             };
+            if !seen.insert(current.clone()) {
+                break;
+            }
             let (page, next) = self.browse_continue(&current).await?;
             token = next;
             pages.push(page);
@@ -259,11 +263,15 @@ impl InnerTube {
     async fn continuations(&self, endpoint: &str, first: Value) -> Result<Vec<Value>> {
         let mut token = parse::continuation_token(&first);
         let mut pages = vec![first];
+        let mut seen = std::collections::HashSet::new();
 
         while pages.len() < MAX_PAGES {
             let Some(current) = token.take() else {
                 break;
             };
+            if !seen.insert(current.clone()) {
+                break;
+            }
             let page = self
                 .post(endpoint, json!({ "continuation": current }))
                 .await?;
@@ -331,7 +339,9 @@ impl InnerTube {
             .await
             .map_err(|error| ProviderError::Network(format!("{endpoint}: {error}")))?;
 
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        if status == reqwest::StatusCode::UNAUTHORIZED
+            || (status == reqwest::StatusCode::FORBIDDEN && endpoint != "player")
+        {
             return Err(self.sign_out(endpoint, &body));
         }
         if !status.is_success() {
@@ -521,8 +531,11 @@ pub(crate) fn pick_audio_format(value: &Value) -> Option<(String, u64, u64)> {
         if !f["mimeType"].as_str().is_some_and(|m| m.contains("audio/")) {
             continue;
         }
+        let Some(url) = f["url"].as_str() else {
+            continue;
+        };
         let candidate = (
-            f["url"].as_str()?.to_owned(),
+            url.to_owned(),
             f["itag"].as_u64().unwrap_or_default(),
             f["bitrate"].as_u64().unwrap_or_default(),
         );
@@ -533,14 +546,8 @@ pub(crate) fn pick_audio_format(value: &Value) -> Option<(String, u64, u64)> {
     best
 }
 
-/// Срок жизни googlevideo-ссылки из её параметра `expire=` (unix-секунды).
-///
-/// Параметра нет — `None`: незнакомый URL считается короткоживущим,
-/// и `StreamSource::Remote` с `expires_at: None` кэшироваться не будет.
 pub(crate) fn expire_from_url(url: &str) -> Option<SystemTime> {
-    let start = url.split(&['?', '&']).find_map(|q| q.strip_prefix("expire="))?;
-    let ts: u64 = start.parse().ok()?;
-    Some(UNIX_EPOCH + Duration::from_secs(ts))
+    tmus_provider::ytdlp::parse_expire(url)
 }
 
 /// Параметры фильтра поиска WEB_REMIX.
@@ -620,20 +627,22 @@ fn snippet(body: &str) -> String {
 /// `Range: bytes=0-0` (≤ 1 MiB) даёт 206, весь файл разом — снова 403.
 /// Проба в 1 байт ловит ровно этот класс отказа до того, как плеер
 /// покажет «тихий stopped». Замерено 21.09.2026, 3/3 раунда.
-pub(crate) async fn probe(url: &str, user_agent: Option<&str>) -> Result<u16> {
-    const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-    let mut builder = reqwest::Client::builder()
+static PROBE_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(PROBE_TIMEOUT);
-    if let Some(user_agent) = user_agent {
-        builder = builder.user_agent(user_agent);
-    }
-    let http = builder
+        .timeout(Duration::from_secs(10))
         .build()
-        .map_err(|error| ProviderError::Network(error.to_string()))?;
-    let response = http
+        .expect("probe reqwest client")
+});
+
+pub(crate) async fn probe(url: &str, user_agent: Option<&str>) -> Result<u16> {
+    let mut req = PROBE_CLIENT
         .get(url)
-        .header(reqwest::header::RANGE, "bytes=0-0")
+        .header(reqwest::header::RANGE, "bytes=0-0");
+    if let Some(user_agent) = user_agent {
+        req = req.header(reqwest::header::USER_AGENT, user_agent);
+    }
+    let response = req
         .send()
         .await
         .map_err(|error| ProviderError::Network(error.to_string()))?;

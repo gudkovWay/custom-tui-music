@@ -130,6 +130,7 @@ impl fmt::Display for PlaylistId {
 /// Единица воспроизведения. Достаточна и для MPRIS, и для Discord RPC,
 /// и для отрисовки в TUI — эти потребители не знают о провайдерах.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Track {
     pub id: TrackId,
     pub title: String,
@@ -160,6 +161,7 @@ impl Track {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Playlist {
     pub id: PlaylistId,
     pub title: String,
@@ -233,6 +235,7 @@ pub const EQ_GAIN_LIMIT_DB: f64 = 15.0;
 /// зашито в протокол и в mpv-фильтр, `Vec` добавил бы аллокацию
 /// без гибкости.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct EqState {
     /// Применять ли эквалайзер к воспроизведению. Выключенный
     /// эквалайзер сохраняет полосы — пользователь ожидает вернуть
@@ -245,6 +248,23 @@ pub struct EqState {
     /// ([`EQ_GAIN_LIMIT_DB`]). Индекс соответствует
     /// [`EQ_FREQUENCIES_HZ`].
     pub bands: [f64; 10],
+}
+
+impl EqState {
+    /// Санитизировать усиления: не-конечные значения (`NaN`/`±Inf` из
+    /// ручного `config.toml`) сбрасываются в `0.0`, остальные зажимаются
+    /// в `±EQ_GAIN_LIMIT_DB`.
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        for gain in &mut self.bands {
+            *gain = if gain.is_finite() {
+                gain.clamp(-EQ_GAIN_LIMIT_DB, EQ_GAIN_LIMIT_DB)
+            } else {
+                0.0
+            };
+        }
+        self
+    }
 }
 
 impl Default for EqState {
@@ -321,6 +341,20 @@ pub enum SearchKind {
     Playlists,
 }
 
+impl SearchKind {
+    /// Соответствует ли элемент выдачи запрошенному виду поиска.
+    /// Общее правило для всех провайдеров (DRY).
+    #[must_use]
+    pub fn matches_result(self, item: &SearchResult) -> bool {
+        match (self, item) {
+            (Self::Tracks, SearchResult::Track(_))
+            | (Self::Artists, SearchResult::Artist { .. })
+            | (Self::Playlists | Self::Albums, SearchResult::Playlist(_)) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Оценка трека: лайк, дизлайк или её отсутствие.
 ///
 /// `Default = None` нужен, чтобы история без оценок не писала в SQLite
@@ -336,6 +370,27 @@ pub enum Rating {
     None,
     Liked,
     Disliked,
+}
+
+impl Rating {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Liked => "liked",
+            Self::Disliked => "disliked",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(Self::None),
+            "liked" => Some(Self::Liked),
+            "disliked" => Some(Self::Disliked),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

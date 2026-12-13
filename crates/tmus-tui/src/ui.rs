@@ -330,22 +330,31 @@ async fn refresh_provider_badges(app: &mut App) {
 }
 
 fn enter_terminal() -> Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
-    // Хук паники обязан вернуть терминал: без него паника оставляет
-    // человека с raw mode и alternate screen в обычном шелле.
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = restore_terminal();
         original_hook(info);
     }));
     terminal::enable_raw_mode()?;
-    execute!(stdout(), terminal::EnterAlternateScreen)?;
+    if let Err(err) = execute!(stdout(), terminal::EnterAlternateScreen) {
+        let _ = terminal::disable_raw_mode();
+        return Err(err.into());
+    }
     let backend = CrosstermBackend::new(stdout());
-    Ok(Terminal::new(backend)?)
+    match Terminal::new(backend) {
+        Ok(term) => Ok(term),
+        Err(err) => {
+            let _ = restore_terminal();
+            Err(err.into())
+        }
+    }
 }
 
 fn restore_terminal() -> Result<()> {
-    terminal::disable_raw_mode()?;
-    execute!(stdout(), terminal::LeaveAlternateScreen)?;
+    let raw_res = terminal::disable_raw_mode();
+    let alt_res = execute!(stdout(), terminal::LeaveAlternateScreen);
+    raw_res?;
+    alt_res?;
     Ok(())
 }
 
@@ -522,6 +531,9 @@ fn reconcile_open_playlist(app: &mut App, playlists: &[Playlist]) {
 /// `true` — выход из TUI. Ошибки команд не роняют интерфейс: показываем
 /// их в строке состояния и продолжаем.
 async fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Result<bool> {
+    if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
+        return Ok(true);
+    }
     if app.search_mode {
         return handle_search_key(app, code).await.map(|_| false);
     }
@@ -530,7 +542,6 @@ async fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Re
     }
     match code {
         KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(true),
-        KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => return Ok(true),
         KeyCode::Tab => app.nav.tab(),
         KeyCode::Char('l') | KeyCode::Right => {
             if app.nav.enter_playlist(&app.playlists) {
@@ -541,8 +552,8 @@ async fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Re
         KeyCode::Char('j') | KeyCode::Down => {
             let (p, q, s, t) = (
                 app.playlists.len(),
-                app.state.queue_len,
-                app.search_results.len(),
+                usize::from(app.state.track.is_some()),
+                app.search_view.len(),
                 app.track_view.len(),
             );
             app.nav.move_active(1, p, q, s, t);
@@ -555,8 +566,8 @@ async fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Re
         KeyCode::Char('k') | KeyCode::Up => {
             let (p, q, s, t) = (
                 app.playlists.len(),
-                app.state.queue_len,
-                app.search_results.len(),
+                usize::from(app.state.track.is_some()),
+                app.search_view.len(),
                 app.track_view.len(),
             );
             app.nav.move_active(-1, p, q, s, t);
@@ -568,7 +579,7 @@ async fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Re
         KeyCode::Char(' ') => {
             if app.nav.focus == Focus::Tracks {
                 if let Some(cmd) = track_cmd(app) {
-                    call_quiet(app, cmd).await;
+                    fire(app, cmd);
                 }
             } else {
                 call_quiet(app, Cmd::Toggle).await;
@@ -602,12 +613,12 @@ async fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Re
         KeyCode::Char('d') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.show_disliked = !app.show_disliked;
         }
-        // c: источник каталога None (все) -> провайдеры по алфавиту ->
+        // c: источник каталога None (все) -> ytmusic -> остальные провайдеры ->
         // снова None. Библиотека перечитывается сразу, поиск — той же
         // логикой, что Enter в строке поиска, если результаты есть.
         KeyCode::Char('c') => {
             let mut keys: Vec<String> = app.badges.keys().cloned().collect();
-            keys.sort();
+            keys.sort_by(|a, b| (a != "ytmusic", a.as_str()).cmp(&(b != "ytmusic", b.as_str())));
             let next = match &app.source.provider {
                 None => keys.first().cloned(),
                 Some(cur) => {
@@ -847,11 +858,37 @@ async fn playlist_remove_or_delete(app: &mut App) {
             // PlaylistsChanged треки не несёт.
             let Some(sel) = app.nav.playlist_sel.selected() else { return };
             let Some(&position) = app.track_view.get(sel) else { return };
-            app.playlist_tracks.remove(position);
-            if let Some(entry) = app.playlist_cache.get_mut(&id) {
-                entry.tracks.remove(position);
+            if position >= app.playlist_tracks.len() {
+                return;
             }
-            call_quiet(app, Cmd::PlaylistRemoveAt { playlist: id, position }).await;
+            match app
+                .client
+                .call(Cmd::PlaylistRemoveAt { playlist: id.clone(), position })
+                .await
+            {
+                Ok(_) => {
+                    app.playlist_tracks.remove(position);
+                    if let Some(entry) = app.playlist_cache.get_mut(&id) {
+                        if position < entry.tracks.len() {
+                            entry.tracks.remove(position);
+                        }
+                    }
+                    // Синхронизируем track_view сразу, чтобы повторное `D` не
+                    // паниковало по устаревшему индексу до следующего `draw()`.
+                    app.track_view = visible_track_indices(
+                        &app.playlist_tracks,
+                        &app.ratings,
+                        app.show_disliked,
+                    );
+                    if app.track_view.is_empty() {
+                        app.nav.playlist_sel.select(None);
+                    } else if sel >= app.track_view.len() {
+                        app.nav.playlist_sel.select(Some(app.track_view.len() - 1));
+                    }
+                    app.notice = None;
+                }
+                Err(e) => app.notice = Some(e.to_string()),
+            }
         } else {
             let supported = app
                 .capabilities
@@ -861,13 +898,19 @@ async fn playlist_remove_or_delete(app: &mut App) {
                 app.notice = Some("провайдер не поддерживает удаление треков".to_owned());
                 return;
             }
-            let Some(track) = selected_track(app) else { return };
+            // Всегда удаляем трек ПОД КУРСОРОМ, а не играющий трек из state.track!
+            let Some(track) = cursor_track_in_playlist(app) else { return };
             match app.client.call(Cmd::PlaylistRemove { playlist: id.clone(), track: track.clone() }).await {
                 Ok(_) => {
                     app.playlist_tracks.retain(|t| t.id != track);
                     if let Some(entry) = app.playlist_cache.get_mut(&id) {
                         entry.tracks.retain(|t| t.id != track);
                     }
+                    app.track_view = visible_track_indices(
+                        &app.playlist_tracks,
+                        &app.ratings,
+                        app.show_disliked,
+                    );
                     app.notice = None;
                 }
                 Err(e) => app.notice = Some(e.to_string()),
@@ -926,6 +969,9 @@ async fn load_selected_playlist(app: &mut App) {
     let id = playlist.id.clone();
     if let Some(entry) = app.playlist_cache.get(&id) {
         if entry.loaded_at.elapsed() < PLAYLIST_CACHE_TTL {
+            // Сбрасываем отложенную загрузку прежнего плейлиста, иначе через
+            // 400 мс она перезапишет кэшированный список.
+            app.pending_load = None;
             app.playlist_tracks = entry.tracks.clone();
             app.notice = None;
             return;
@@ -1052,23 +1098,29 @@ fn rate_toggle(current: Option<Rating>, want: Rating) -> Rating {
 /// Space/Return: плейлист (через фильтр), очередь (единственный
 /// видимый трек — текущий) или результат поиска. Курсор вне трека
 /// (плейлисты библиотеки, плейлист/артист в поиске) — ничего.
+/// Трек строго под курсором открытого плейлиста (для удаления по `D`).
+fn cursor_track_in_playlist(app: &App) -> Option<TrackId> {
+    if app.nav.focus != Focus::Tracks {
+        return None;
+    }
+    let idx = app.nav.playlist_sel.selected()?;
+    let real_idx = *app.track_view.get(idx)?;
+    app.playlist_tracks.get(real_idx).map(|t| t.id.clone())
+}
+
 fn selected_track(app: &App) -> Option<TrackId> {
     if let Some(t) = app.state.track.as_ref() {
         return Some(t.id.clone());
     }
     if app.nav.focus == Focus::Tracks {
-        let idx = app.nav.playlist_sel.selected()?;
-        let idx = *app.track_view.get(idx)?;
-        return app.playlist_tracks.get(idx).map(|t| t.id.clone());
+        return cursor_track_in_playlist(app);
     }
     match app.nav.panel {
-        Panel::Queue => {
-            // Играющий уже проверен выше; в тишине в очереди цели нет.
-            None
-        }
+        Panel::Queue => None,
         Panel::Search => {
             let idx = app.nav.search_sel.selected()?;
-            match app.search_results.get(idx) {
+            let real_idx = *app.search_view.get(idx)?;
+            match app.search_results.get(real_idx) {
                 Some(SearchResult::Track(t)) => Some(t.id.clone()),
                 _ => None,
             }

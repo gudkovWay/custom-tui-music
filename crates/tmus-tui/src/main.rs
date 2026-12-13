@@ -292,7 +292,15 @@ async fn main() -> Result<()> {
         CliCmd::Next => Cmd::Next,
         CliCmd::Prev => Cmd::Prev,
         CliCmd::Seek { seconds } => parse_seek(&seconds)?,
-        CliCmd::Vol { value } => parse_vol(&value, current_volume(&mut client).await?)?,
+        CliCmd::Vol { value } => {
+            let trimmed = value.trim();
+            let base = if trimmed.starts_with('+') || trimmed.starts_with('-') {
+                current_volume(&mut client).await?
+            } else {
+                0.0
+            };
+            parse_vol(&value, base)?
+        }
         CliCmd::Eq { on, off, preset, band, json } => {
             let enabled = match (on, off) {
                 (true, true) => bail!("--on и --off вместе задавать нельзя"),
@@ -300,9 +308,6 @@ async fn main() -> Result<()> {
                 (false, true) => Some(false),
                 (false, false) => None,
             };
-            // `--band` задаёт одну полосу абсолютным значением, а демон
-            // принимает только полную десятку: текущие полосы читаем
-            // здесь и подменяем один элемент.
             let bands = match &band {
                 Some(spec) => {
                     let (index, gain) = parse_band(spec)?;
@@ -323,7 +328,8 @@ async fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            Cmd::Equalizer { enabled, preset, bands }
+            let payload = client.call(Cmd::Equalizer { enabled, preset, bands }).await?;
+            return print_payload(payload, json);
         }
         CliCmd::Status { json } => return print_payload(client.call(Cmd::State).await?, json),
         CliCmd::Providers { json } => return print_payload(client.call(Cmd::Providers).await?, json),
@@ -389,16 +395,15 @@ async fn main() -> Result<()> {
             return run_search(&mut client, &query, kind, provider, json).await;
         }
         CliCmd::PlayContext { tracks, start } => {
-            // По запятым, с обрезкой пробелов: строку собирает сервис
-            // плагина через table.concat, а человек может вписать руками.
-            // Пустой сегмент/битый id отдаём parse_track_id — те же
-            // сообщения, что и у одиночного `play`.
             let ids = tracks
                 .split(',')
                 .map(|s| parse_track_id(s.trim()))
                 .collect::<Result<Vec<_>>>()?;
             if ids.is_empty() {
                 bail!("пустой список треков: укажите хотя бы один prov:id");
+            }
+            if start >= ids.len() {
+                bail!("--start ({start}) выходит за пределы списка из {} треков", ids.len());
             }
             Cmd::PlayContext { tracks: ids, start }
         }
@@ -701,28 +706,31 @@ fn format_search_result(r: &tmus_core::model::SearchResult) -> String {
     }
 }
 
+fn write_stdout_line(line: &str) -> std::io::Result<bool> {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    match writeln!(out, "{line}").and_then(|()| out.flush()) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 async fn run_events(paths: &Paths) -> Result<()> {
     let mut rx = client::Client::subscribe(paths).await?;
     loop {
-        // По одному JSON на строку с flush: потребитель — runStream
-        // плагина, без flush бар обновляется рывками по буферу.
-        //
-        // Keepalive при простое: у noctalia.runStream нет колбэка
-        // смерти потока, и сервис плагина отличает «демон молчит,
-        // потому что на паузе» от «поток умер вместе с демоном» только
-        // по молчанию. На паузе демон событий не шлёт вовсе, поэтому
-        // клиент сам отмечается каждые 2 с простоя.
         tokio::select! {
             event = rx.recv() => {
                 let Some(event) = event else { break };
-                println!("{}", serde_json::to_string(&event)?);
-                use std::io::Write as _;
-                std::io::stdout().flush()?;
+                let line = serde_json::to_string(&event)?;
+                if !write_stdout_line(&line)? {
+                    break;
+                }
             }
             _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                println!("{}", KEEPALIVE_LINE);
-                use std::io::Write as _;
-                std::io::stdout().flush()?;
+                if !write_stdout_line(KEEPALIVE_LINE)? {
+                    break;
+                }
             }
         }
     }
@@ -745,6 +753,9 @@ fn split_provider(s: &str) -> Result<(ProviderId, String)> {
     let Some((name, id)) = s.split_once(':') else {
         bail!("ожидался идентификатор вида <provider>:<id>, получено {s:?}");
     };
+    if id.is_empty() {
+        bail!("пустой идентификатор после префикса провайдера: {s:?}");
+    }
     let provider = ProviderId::from_name(name).ok_or_else(|| {
         let known = ProviderId::ALL.iter().map(|p| p.as_str()).collect::<Vec<_>>().join(", ");
         anyhow::anyhow!("неизвестный провайдер {name:?}; известны: {known}")
@@ -752,17 +763,28 @@ fn split_provider(s: &str) -> Result<(ProviderId, String)> {
     Ok((provider, id.to_owned()))
 }
 
+fn parse_finite_f64(raw: &str, what: &str) -> Result<f64> {
+    let val: f64 = raw.parse()?;
+    if !val.is_finite() {
+        bail!("недопустимое значение {what}: {raw:?}");
+    }
+    Ok(val)
+}
+
 /// Знак решает режим: `"+15"`/`"-15"` — сдвиг от текущей позиции,
 /// `"90"` — абсолютная позиция от начала.
 pub fn parse_seek(s: &str) -> Result<Cmd> {
     let s = s.trim();
     if let Some(rest) = s.strip_prefix('+') {
-        return Ok(Cmd::SeekBy { delta: rest.parse()? });
+        return Ok(Cmd::SeekBy { delta: parse_finite_f64(rest, "сдвига")? });
     }
     if let Some(rest) = s.strip_prefix('-') {
-        return Ok(Cmd::SeekBy { delta: -rest.parse::<f64>()? });
+        return Ok(Cmd::SeekBy { delta: -parse_finite_f64(rest, "сдвига")? });
     }
-    Ok(Cmd::Seek { position: Duration::from_secs_f64(s.parse()?) })
+    let secs = parse_finite_f64(s, "позиции")?;
+    let position = Duration::try_from_secs_f64(secs)
+        .map_err(|_| anyhow::anyhow!("позиция вне допустимого диапазона: {s:?}"))?;
+    Ok(Cmd::Seek { position })
 }
 
 /// `"+5"`/`"-5"` считаются от текущей и зажимаются в 0..100, `"40"` —
@@ -770,11 +792,11 @@ pub fn parse_seek(s: &str) -> Result<Cmd> {
 pub fn parse_vol(s: &str, current: f64) -> Result<Cmd> {
     let s = s.trim();
     let value = if let Some(rest) = s.strip_prefix('+') {
-        (current + rest.parse::<f64>()?).clamp(0.0, 100.0)
+        (current + parse_finite_f64(rest, "громкости")?).clamp(0.0, 100.0)
     } else if let Some(rest) = s.strip_prefix('-') {
-        (current - rest.parse::<f64>()?).clamp(0.0, 100.0)
+        (current - parse_finite_f64(rest, "громкости")?).clamp(0.0, 100.0)
     } else {
-        s.parse::<f64>()?.clamp(0.0, 100.0)
+        parse_finite_f64(s, "громкости")?.clamp(0.0, 100.0)
     };
     Ok(Cmd::SetVolume { volume: value })
 }
@@ -1179,5 +1201,16 @@ mod tests {
             format_eq(&eq),
             "eq on Rock +5.0 +4.0 +2.0 +0.0 -1.0 +0.0 +0.0 +2.0 +4.0 +5.0"
         );
+    }
+
+    #[test]
+    fn cli_parsers_reject_non_finite_and_empty_ids() {
+        assert!(parse_seek("NaN").is_err());
+        assert!(parse_seek("+inf").is_err());
+        assert!(parse_seek("-NaN").is_err());
+        assert!(parse_vol("NaN", 50.0).is_err());
+        assert!(parse_vol("+inf", 50.0).is_err());
+        assert!(split_provider("ytmusic:").is_err());
+        assert!(split_provider(":abc").is_err());
     }
 }
