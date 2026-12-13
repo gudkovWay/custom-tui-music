@@ -272,6 +272,12 @@ pub trait Catalog: Send + Sync {
 pub trait Resolver: Send + Sync {
     fn provider(&self) -> ProviderId;
 
+    /// Мгновенная синхронная проверка локального дискового или свежего
+    /// in-memory кэша без сети и семафоров. Дефолт — `None`.
+    fn fast_cached(&self, _track: &TrackId) -> Option<StreamSource> {
+        None
+    }
+
     async fn resolve(&self, track: &TrackId) -> Result<StreamSource>;
 }
 

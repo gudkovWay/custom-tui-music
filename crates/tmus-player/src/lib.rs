@@ -75,11 +75,13 @@ struct Inner {
     /// sender/receiver: у `Sender` нет чтения текущего значения.
     play_gen: tokio::sync::watch::Sender<u64>,
     play_gen_rx: tokio::sync::watch::Receiver<u64>,
-    /// Сериализатор запусков yt-dlp: один резолв — 0.9 CPU-с и 335 МБ,
-    /// поэтому параллелить их бессмысленно, ждущие проверяют gen и выходят.
-    /// Семафор внедряется снаружи и общий на процесс: филлер демона
-    /// зовёт тот же резолв, и без общего гейта он обгонял плеер.
+    /// Фоновый семафор резолвов (предзагрузка + кэш-филлер демона).
+    /// Интерактивные команды плеера НЕ ждут этот семафор, чтобы фоновая
+    /// докачка yt-dlp не замораживала клик пользователя на 15–20 с.
     resolve_gate: Arc<tokio::sync::Semaphore>,
+    /// Отдельный 1-слотовый семафор для интерактивных сетевых резолвов
+    /// самого плеера (сериализует быстрые скипы без блокировки от филлера).
+    player_gate: tokio::sync::Semaphore,
     /// Хендл живой предзагрузки с её целью: прерывать надо только чужую.
     /// Своя (тот же трек) доживёт и положит результат в слот — убив её,
     /// settle скипа запускал бы второй yt-dlp на тот же трек.
@@ -233,6 +235,7 @@ impl Player {
                 play_gen,
                 play_gen_rx,
                 resolve_gate,
+                player_gate: tokio::sync::Semaphore::new(1),
                 preload_task: tokio::sync::Mutex::new(None),
                 skip_settle: tokio::sync::Mutex::new(None),
                 changed: tokio::sync::Notify::new(),
@@ -434,6 +437,9 @@ impl Player {
                 if this.generation() != base_gen {
                     return;
                 }
+                if this.fast_cached(&preload_target).is_some() {
+                    return;
+                }
                 let permit = this
                     .inner
                     .resolve_gate
@@ -525,16 +531,29 @@ impl Player {
     /// свои ~4 с, держа семафор, — скип вставал в очередь позади него,
     /// и два быстрых нажатия звучали как «сначала грузится первый,
     /// потом второй»: цепочка ~8 с вместо ~4 с от последнего нажатия.
+    fn fast_cached(&self, track_id: &TrackId) -> Option<tmus_core::model::StreamSource> {
+        let provider = self.inner.registry.get(track_id.provider)?;
+        provider.resolver().fast_cached(track_id)
+    }
+
     async fn resolve_fresh(
         &self,
         track_id: &TrackId,
         my_gen: u64,
     ) -> Result<Option<tmus_core::model::StreamSource>, PlayerError> {
+        // Локальный диск и свежий in-memory кэш отдаются мгновенно (0 мс),
+        // не вставая в очередь к сетевым резолвам.
+        if let Some(source) = self.fast_cached(track_id) {
+            if self.generation() != my_gen {
+                return Ok(None);
+            }
+            return Ok(Some(source));
+        }
         let _permit = tokio::select! {
             biased;
             _ = self.superseded(my_gen) => return Ok(None),
-            permit = self.inner.resolve_gate.acquire() => {
-                permit.expect("семафор резолва живёт столько же, сколько плеер")
+            permit = self.inner.player_gate.acquire() => {
+                permit.expect("семафор плеера живёт столько же, сколько плеер")
             }
         };
         if self.generation() != my_gen {

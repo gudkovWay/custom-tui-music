@@ -107,6 +107,24 @@ impl Resolver for CachedResolver {
         self.provider
     }
 
+    fn fast_cached(&self, track: &TrackId) -> Option<StreamSource> {
+        let local = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.lookup_audio(track)
+        };
+        if let Ok(Some(path)) = local {
+            return Some(StreamSource::Local(path));
+        }
+        let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = mem.get(track) {
+            if entry.is_fresh() {
+                return Some(entry.source.clone());
+            }
+            mem.remove(track);
+        }
+        None
+    }
+
     async fn resolve(&self, track: &TrackId) -> Result<StreamSource> {
         // 1. Офлайн-кэш на диске.
         let local = {

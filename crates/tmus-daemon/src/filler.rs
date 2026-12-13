@@ -260,8 +260,7 @@ impl RetryState {
         matches!(self.failures, 1 | 2 | 3 | 4)
     }
 
-    /// Успех (или отмена вне окна) сбрасывает серию: трек скачался —
-    /// наказывать его за прошлые глюки сети нечего.
+    #[cfg(test)]
     fn record_success(&mut self) {
         self.failures = 0;
         self.retry_after = None;
