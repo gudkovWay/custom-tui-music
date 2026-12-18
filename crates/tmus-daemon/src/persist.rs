@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tmus_core::model::{EqState, LoopMode, Track};
+use tmus_core::model::{EqState, LoopMode, PlaylistId, Track};
 use tmus_core::paths::Paths;
 use tmus_core::protocol::Event;
 
@@ -36,6 +36,10 @@ struct PersistState {
     /// конфиговый EQ, наложенный на старте до `restore`.
     #[serde(default)]
     equalizer: Option<EqState>,
+    /// Исходный плейлист очереди, чтобы после перезапуска демона хвост
+    /// продолжал догружаться при подходе к концу очереди.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    playlist: Option<PlaylistId>,
 }
 
 /// Путь файла очереди. Каталог тот же, куда пишет
@@ -60,6 +64,7 @@ pub async fn flush_now(app: &App) -> anyhow::Result<()> {
         shuffle: snapshot.3,
         volume: Some(app.player().volume().await),
         equalizer: Some(app.player().equalizer().await),
+        playlist: app.active_playlist_queue().await,
     };
     let file = queue_file(app.paths());
     let state_dir = app.paths().state_dir().to_path_buf();
@@ -165,6 +170,9 @@ pub async fn restore(app: &App) {
     app.player()
         .with_queue(|q| q.restore(state.queue, state.index, state.loop_mode, state.shuffle))
         .await;
+    if let Some(playlist) = state.playlist {
+        app.set_playlist_queue(playlist).await;
+    }
     // Громкость и эквалайзер применяются после очереди и НЕ валят старт:
     // битое сохранённое значение не должно стоить человеку музыки.
     if let Some(volume) = state.volume.filter(|v| v.is_finite()) {
@@ -195,6 +203,20 @@ mod tests {
         .expect("старый снапшот обязан парситься");
         assert_eq!(state.volume, None);
         assert_eq!(state.equalizer, None);
+        assert_eq!(state.playlist, None);
+    }
+
+    /// Снапшот с исходным плейлистом сохраняет и восстанавливает `playlist`.
+    #[test]
+    fn snapshot_with_playlist_source_round_trips() {
+        let state: PersistState = serde_json::from_str(
+            r#"{"queue":[],"index":null,"loop_mode":"none","shuffle":false,
+                "playlist":{"provider":"local","id":"liked"}}"#,
+        )
+        .expect("снапшот с плейлистом обязан парситься");
+        let playlist = state.playlist.expect("плейлист должен сохраняться");
+        assert_eq!(playlist.provider.as_str(), "local");
+        assert_eq!(playlist.id, "liked");
     }
 
     /// Новый снапшот несёт громкость и эквалайзер: парсятся как есть.

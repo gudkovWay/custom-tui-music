@@ -17,7 +17,7 @@ use std::sync::Arc;
 use tmus_core::cache::Cache;
 use tmus_core::config::Config;
 use tmus_core::model::{
-    eq_presets, PlaybackStatus, PlaylistId, Track, TrackId, EQ_GAIN_LIMIT_DB,
+    eq_presets, LoopMode, PlaybackStatus, PlaylistId, Track, TrackId, EQ_GAIN_LIMIT_DB,
 };
 use tmus_core::paths::Paths;
 use tmus_core::protocol::{Ack, CatalogSource, Cmd, Event, Payload, QueueView};
@@ -25,7 +25,7 @@ use tmus_player::Player;
 use tmus_provider::Registry;
 use tokio::sync::broadcast;
 
-use crate::catalog::{resolve_catalog_source, HomeCache, RadioSession};
+use crate::catalog::{resolve_catalog_source, HomeCache, PlaylistQueueSession, RadioSession};
 use crate::filler;
 
 /// Сколько событий держится в шине для отстающего подписчика.
@@ -69,6 +69,14 @@ pub struct App {
     /// страницы, опоздавший к явной замене контекста, обязан уйти в
     /// никуда, а не перезаписать новую очередь.
     pub(crate) radio_generation: std::sync::atomic::AtomicU64,
+    /// Активная сессия догрузки очереди, запущенной из плейлиста (`Cmd::PlayPlaylist`).
+    pub(crate) playlist_queue: tokio::sync::Mutex<Option<PlaylistQueueSession>>,
+    /// Поколение сессии плейлиста: защищает новую очередь от опоздавшего
+    /// ответа `playlist_tracks_page` предыдущей сессии.
+    pub(crate) playlist_queue_generation: std::sync::atomic::AtomicU64,
+    /// Уведомление о завершении текущей догрузки хвоста плейлиста (чтобы
+    /// `Cmd::Next` на последнем треке мог дождаться фонового refill без дубля).
+    pub(crate) playlist_refill_done: tokio::sync::Notify,
     /// Сигнал «пора гаситься». Нужен, потому что `Cmd::Shutdown`
     /// приходит из задачи control-socket, а гасить обязан `main`: только
     /// он снимает файл сокета и убивает mpv. Вызов `std::process::exit`
@@ -118,6 +126,9 @@ impl App {
             radio: tokio::sync::Mutex::new(None),
             liked_pager: tokio::sync::Mutex::new(()),
             radio_generation: std::sync::atomic::AtomicU64::new(0),
+            playlist_queue: tokio::sync::Mutex::new(None),
+            playlist_queue_generation: std::sync::atomic::AtomicU64::new(0),
+            playlist_refill_done: tokio::sync::Notify::new(),
             shutdown,
             auth_retry: std::sync::Mutex::new(std::collections::HashMap::new()),
             self_arc: std::sync::OnceLock::new(),
@@ -410,9 +421,10 @@ impl App {
                 Ok(Payload::Ack(Ack::default()))
             }
             Cmd::QueueClear => {
-                // Явная замена контекста: хвост радио к пустой очереди
+                // Явная замена контекста: хвост радио/плейлиста к пустой очереди
                 // не прирастает, и mpv останавливается с очисткой current/pending.
                 self.cancel_radio().await;
+                self.cancel_playlist_queue().await;
                 self.player.with_queue(|q| q.clear()).await;
                 let _ = self.player.stop_playback().await;
                 self.emit(Event::QueueChanged { len: 0, index: None });
@@ -606,6 +618,7 @@ impl App {
         // (Для фолбэка `PlayRadio` на провайдере без радио сессия уже
         // снята — повторная отмена безвредна.)
         self.cancel_radio().await;
+        self.cancel_playlist_queue().await;
         self.play_track_inner(id).await
     }
 
@@ -658,8 +671,9 @@ impl App {
     /// Контекст из готового списка треков — обобщение `play_playlist`
     /// без чтения плейлиста: список приносит сам клиент.
     async fn play_context(&self, ids: Vec<TrackId>, start: usize) -> anyhow::Result<()> {
-        // Явная замена контекста хоронит радио-сессию.
+        // Явная замена контекста хоронит радио- и плейлист-сессии.
         self.cancel_radio().await;
+        self.cancel_playlist_queue().await;
         if ids.is_empty() {
             anyhow::bail!("пустой контекст воспроизведения");
         }
@@ -725,6 +739,7 @@ impl App {
                 q.len()
             })
             .await;
+        self.set_playlist_queue(id.clone()).await;
         self.emit(Event::QueueChanged { len, index: Some(start) });
         self.play_known(&first).await
     }
@@ -738,6 +753,14 @@ impl App {
     /// незакэшированном треке — закрывая давний пункт TODO). Ошибки
     /// запуска видны событием `StateChanged` и журналом демона.
     pub(crate) async fn step(&self, forward: bool) -> anyhow::Result<()> {
+        if forward
+            && self
+                .player
+                .with_queue(|q| q.positions_remaining() == 0 && q.loop_mode() == LoopMode::None)
+                .await
+        {
+            self.refill_playlist_now().await;
+        }
         match self.player.skip(forward).await {
             Some(_) => Ok(()),
             None => {
@@ -2075,5 +2098,139 @@ mod tests {
             .expect("page");
         assert!(tracks.is_empty());
         assert_eq!(next, None);
+    }
+
+    /// Очередь из плейлиста догружает следующую страницу при подходе к хвосту
+    /// и при `Cmd::Next` на последнем треке, а после исчерпания останавливается.
+    #[tokio::test]
+    async fn play_playlist_refills_next_page_at_tail_and_on_next() {
+        let (app, provider, _dir) = app_full(false, false).await;
+        provider.set_pages(vec![page_of(0, 2), page_of(2, 2), page_of(4, 2)]);
+        let playlist = PlaylistId::new(ProviderId::YTMUSIC, "PLrefill");
+
+        app.handle(Cmd::PlayPlaylist { playlist: playlist.clone(), track: None })
+            .await
+            .expect("play playlist");
+        assert_eq!(app.player.state().await.queue_len, 2);
+
+        // remaining == 1 <= PLAYLIST_REFILL_AHEAD: фоновый refill подтянет page 2.
+        let notified = app.playlist_refill_done.notified();
+        app.maybe_refill_playlist().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), notified)
+            .await
+            .expect("background refill completed");
+
+        let queue = match app.handle(Cmd::Queue).await.expect("queue") {
+            Payload::Queue(q) => q,
+            other => panic!("неожиданный ответ: {other:?}"),
+        };
+        let ids: Vec<_> = queue.tracks.iter().map(|t| t.id.id.as_str()).collect();
+        assert_eq!(ids, vec!["v0", "v1", "v2", "v3"]);
+
+        // Переходим на последний загруженный трек и жмём Next: синхронная догрузка
+        // подтягивает page 3 и переходит на v4 вместо остановки.
+        app.handle(Cmd::QueueGoto { index: 3 }).await.expect("goto 3");
+        app.handle(Cmd::Next).await.expect("next loads page 3");
+        let state = app.player.state().await;
+        assert_eq!(state.queue_len, 6);
+        assert_eq!(state.queue_index, Some(4));
+        assert_eq!(state.track.as_ref().map(|t| t.id.id.as_str()), Some("v4"));
+    }
+
+    /// Если UI уже пролистал страницу плейлиста в кэш (`LibraryTracksPage`),
+    /// догрузка очереди забирает её из кэша и не перескакивает через неё.
+    #[tokio::test]
+    async fn play_playlist_refill_uses_cached_pages_before_fetching_next() {
+        let (app, provider, _dir) = app_full(false, false).await;
+        provider.set_pages(vec![page_of(0, 2), page_of(2, 2), page_of(4, 2)]);
+        let playlist = PlaylistId::new(ProviderId::YTMUSIC, "PLcache");
+
+        app.handle(Cmd::PlayPlaylist { playlist: playlist.clone(), track: None })
+            .await
+            .expect("play playlist");
+        // Имитируем прокрутку плейлиста в GUI: страница 2 уже попала в SQLite,
+        // а курсор провайдера сдвинулся к странице 3.
+        app.handle(Cmd::LibraryTracksPage { playlist: playlist.clone() })
+            .await
+            .expect("ui page 2");
+
+        app.handle(Cmd::QueueGoto { index: 1 }).await.expect("goto last of page 1");
+        app.handle(Cmd::Next).await.expect("next picks cached page 2");
+        let queue = match app.handle(Cmd::Queue).await.expect("queue") {
+            Payload::Queue(q) => q,
+            other => panic!("неожиданный ответ: {other:?}"),
+        };
+        let ids: Vec<_> = queue.tracks.iter().map(|t| t.id.id.as_str()).collect();
+        assert_eq!(ids, vec!["v0", "v1", "v2", "v3"]);
+        assert_eq!(queue.index, Some(2));
+
+        // Дойдя до конца кэшированной страницы 2, следующий Next подтягивает page 3 из сети.
+        app.handle(Cmd::QueueGoto { index: 3 }).await.expect("goto last of page 2");
+        app.handle(Cmd::Next).await.expect("next fetches page 3");
+        let queue = match app.handle(Cmd::Queue).await.expect("queue") {
+            Payload::Queue(q) => q,
+            other => panic!("неожиданный ответ: {other:?}"),
+        };
+        let ids: Vec<_> = queue.tracks.iter().map(|t| t.id.id.as_str()).collect();
+        assert_eq!(ids, vec!["v0", "v1", "v2", "v3", "v4", "v5"]);
+        assert_eq!(queue.index, Some(4));
+    }
+
+    /// Пустая нетерминальная страница провайдера пропускается до первой непустой.
+    #[tokio::test]
+    async fn play_playlist_refill_skips_empty_nonterminal_page() {
+        let (app, provider, _dir) = app_full(false, false).await;
+        provider.set_pages(vec![page_of(0, 1), Vec::new(), page_of(1, 1)]);
+        let playlist = PlaylistId::new(ProviderId::YTMUSIC, "PLempty");
+
+        app.handle(Cmd::PlayPlaylist { playlist, track: None })
+            .await
+            .expect("play playlist");
+        assert_eq!(app.player.state().await.queue_len, 1);
+
+        app.handle(Cmd::Next).await.expect("next skips empty page");
+        let state = app.player.state().await;
+        assert_eq!(state.queue_len, 2);
+        assert_eq!(state.queue_index, Some(1));
+        assert_eq!(state.track.as_ref().map(|t| t.id.id.as_str()), Some("v1"));
+    }
+
+    /// Смена контекста (`PlayTrack` / `QueueClear`) отменяет сессию догрузки плейлиста.
+    #[tokio::test]
+    async fn play_playlist_refill_cancelled_on_context_switch() {
+        let (app, provider, _dir) = app_full(false, false).await;
+        provider.set_pages(vec![page_of(0, 2), page_of(2, 2)]);
+        let playlist = PlaylistId::new(ProviderId::YTMUSIC, "PLcancel");
+
+        app.handle(Cmd::PlayPlaylist { playlist, track: None })
+            .await
+            .expect("play playlist");
+        assert!(app.active_playlist_queue().await.is_some());
+
+        app.handle(Cmd::PlayTrack { track: TrackId::new(ProviderId::YTMUSIC, "solo") })
+            .await
+            .expect("play track");
+        assert!(app.active_playlist_queue().await.is_none());
+
+        app.refill_playlist_now().await;
+        assert_eq!(app.player.state().await.queue_len, 1);
+    }
+
+    /// В состоянии `Stopped` (после рестарта из `queue.json` до нажатия Play)
+    /// фоновый вахтёр не ходит в сеть за хвостом плейлиста.
+    #[tokio::test]
+    async fn maybe_refill_playlist_skips_when_stopped() {
+        let (app, provider, _dir) = app_full(false, false).await;
+        provider.set_pages(vec![page_of(0, 1), page_of(1, 1)]);
+        let playlist = PlaylistId::new(ProviderId::YTMUSIC, "PLstopped");
+
+        let first = app.playlist_tracks(&playlist, false).await.expect("first page");
+        app.player.with_queue(|q| q.replace(first, 0)).await;
+        app.set_playlist_queue(playlist).await;
+
+        assert_eq!(app.player.state().await.status, PlaybackStatus::Stopped);
+        app.maybe_refill_playlist().await;
+        tokio::task::yield_now().await;
+        assert_eq!(app.player.state().await.queue_len, 1);
     }
 }

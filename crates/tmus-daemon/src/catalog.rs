@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tmus_core::model::{
-    CatalogShelf, HomePage, Playlist, PlaylistId, ProviderId, Rating, SearchKind,
+    CatalogShelf, HomePage, PlaybackStatus, Playlist, PlaylistId, ProviderId, Rating, SearchKind,
     SearchResult, Track, TrackId,
 };
 use tmus_core::protocol::{CatalogSource, Event, ProviderView};
@@ -102,6 +102,17 @@ pub(crate) struct RadioSession {
     /// опоздавший сетевой ответ отличает свою сессию от сменившей её.
     generation: u64,
     continuation: Option<String>,
+    exhausted: bool,
+    refill_in_flight: bool,
+}
+
+/// Активная сессия догрузки очереди, запущенной из плейлиста (`Cmd::PlayPlaylist`).
+///
+/// Первая страница плейлиста (или кэш) уходит в очередь сразу, а хвост
+/// догружается фоново при подходе к концу очереди — по аналогии с [`RadioSession`].
+pub(crate) struct PlaylistQueueSession {
+    playlist: PlaylistId,
+    generation: u64,
     exhausted: bool,
     refill_in_flight: bool,
 }
@@ -913,6 +924,7 @@ impl App {
                 // Отпускаем замок радио ДО play_track_inner/yt-dlp, иначе watcher
                 // и любые команды смены очереди зависают на весь резолв (до 60с).
                 drop(radio);
+                self.cancel_playlist_queue().await;
                 return self.play_track_inner(seed).await;
             }
             Err(err) => {
@@ -968,6 +980,7 @@ impl App {
                 return Err(err.into());
             }
         }
+        self.cancel_playlist_queue().await;
         let len = self
             .player
             .with_queue(|q| {
@@ -1136,6 +1149,233 @@ impl App {
     /// чтобы хвост старого радио не прирастал к новой очереди.
     pub(crate) async fn cancel_radio(&self) {
         *self.radio.lock().await = None;
+    }
+
+    // ────────────────────────────────────────── догрузка хвоста очереди из плейлиста
+
+    /// На сколько позиций до хвоста очереди начинается фоновая догрузка следующей
+    /// страницы плейлиста.
+    const PLAYLIST_REFILL_AHEAD: usize = 3;
+
+    /// Потолок подряд идущих пустых нетерминальных страниц плейлиста за один заход
+    /// догрузки (совпадает с `play_playlist`).
+    const PLAYLIST_MAX_EMPTY_NONTERMINAL: usize = 3;
+
+    /// Привязать текущую очередь к плейлисту для фоновой догрузки хвоста.
+    /// Чисто локальные плейлисты (`local:<id>`, кроме виртуального `local:liked`)
+    /// всегда полны в SQLite и в догрузке не нуждаются.
+    pub(crate) async fn set_playlist_queue(&self, playlist: PlaylistId) {
+        if playlist.provider == ProviderId::LOCAL && !is_liked_virtual(&playlist) {
+            *self.playlist_queue.lock().await = None;
+            return;
+        }
+        let generation = self
+            .playlist_queue_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        *self.playlist_queue.lock().await = Some(PlaylistQueueSession {
+            playlist,
+            generation,
+            exhausted: false,
+            refill_in_flight: false,
+        });
+    }
+
+    /// Отмена сессии догрузки очереди плейлиста при смене контекста.
+    pub(crate) async fn cancel_playlist_queue(&self) {
+        *self.playlist_queue.lock().await = None;
+        self.playlist_refill_done.notify_waiters();
+    }
+
+    /// Текущий плейлист-источник очереди (для персиста в `queue.json`).
+    pub(crate) async fn active_playlist_queue(&self) -> Option<PlaylistId> {
+        self.playlist_queue
+            .lock()
+            .await
+            .as_ref()
+            .map(|session| session.playlist.clone())
+    }
+
+    /// Точка фоновой догрузки из вахтёра: когда очередь плейлиста подходит к
+    /// хвосту, в фоне дописываем следующую страницу. В состоянии `Stopped`
+    /// (например сразу после старта демона из `queue.json`) в сеть не ходим.
+    pub(crate) async fn maybe_refill_playlist(self: &Arc<Self>) {
+        let state = self.player.state().await;
+        if state.status == PlaybackStatus::Stopped {
+            return;
+        }
+        let remaining = self.player.with_queue(|q| q.positions_remaining()).await;
+        if remaining > Self::PLAYLIST_REFILL_AHEAD {
+            return;
+        }
+        let job = {
+            let mut guard = self.playlist_queue.lock().await;
+            let Some(session) = guard.as_mut() else { return };
+            if session.exhausted || session.refill_in_flight {
+                return;
+            }
+            session.refill_in_flight = true;
+            (session.generation, session.playlist.clone())
+        };
+        tokio::spawn(self.clone().playlist_queue_refill(job));
+    }
+
+    /// Синхронная догрузка одной порции плейлиста перед `Cmd::Next` на последнем
+    /// треке очереди. Если фоновая догрузка уже идёт, ждём её завершения без
+    /// дублирования сетевого запроса.
+    pub(crate) async fn refill_playlist_now(&self) {
+        let notified = self.playlist_refill_done.notified();
+        let job = {
+            let mut guard = self.playlist_queue.lock().await;
+            let Some(session) = guard.as_mut() else { return };
+            if session.exhausted {
+                return;
+            }
+            if session.refill_in_flight {
+                None
+            } else {
+                session.refill_in_flight = true;
+                Some((session.generation, session.playlist.clone()))
+            }
+        };
+        match job {
+            Some(job) => self.playlist_queue_refill_inner(job).await,
+            None => {
+                let _ = tokio::time::timeout(Duration::from_secs(15), notified).await;
+            }
+        }
+    }
+
+    async fn playlist_queue_refill(self: Arc<Self>, job: (u64, PlaylistId)) {
+        self.playlist_queue_refill_inner(job).await;
+    }
+
+    async fn playlist_queue_refill_inner(&self, (generation, playlist): (u64, PlaylistId)) {
+        // Сначала проверяем уже закэшированный хвост: пользователь мог пролистать
+        // плейлист в UI (`Cmd::LibraryTracksPage`) раньше, чем воспроизведение
+        // дошло до конца очереди. Без этого шага мы бы пропустили кэшированные страницы.
+        let cached_extra = match self.with_cache(|c| c.playlist_tracks(&playlist)) {
+            Ok(cached) => {
+                let mut accepted = Vec::new();
+                let mut seen = HashSet::new();
+                self.player
+                    .with_queue(|q| {
+                        for track in cached {
+                            if q.find_index(&track.id).is_some() || !seen.insert(track.id.clone()) {
+                                continue;
+                            }
+                            accepted.push(track);
+                        }
+                    })
+                    .await;
+                accepted
+            }
+            Err(err) => {
+                tracing::warn!(playlist = %playlist, %err, "не удалось прочитать кэш плейлиста для догрузки очереди");
+                Vec::new()
+            }
+        };
+
+        if !cached_extra.is_empty() {
+            let mut guard = self.playlist_queue.lock().await;
+            let Some(session) = guard.as_mut().filter(|s| s.generation == generation) else {
+                drop(guard);
+                self.playlist_refill_done.notify_waiters();
+                return;
+            };
+            let mut appended = 0usize;
+            let (len, index) = self
+                .player
+                .with_queue(|q| {
+                    for track in cached_extra {
+                        if q.find_index(&track.id).is_some() {
+                            continue;
+                        }
+                        q.append(track);
+                        appended += 1;
+                    }
+                    (q.len(), q.current_index())
+                })
+                .await;
+            if appended > 0 {
+                self.emit(Event::QueueChanged { len, index });
+                session.refill_in_flight = false;
+                drop(guard);
+                self.playlist_refill_done.notify_waiters();
+                return;
+            }
+            drop(guard);
+        }
+
+        let mut empty_nonterminal = 0usize;
+        loop {
+            let result = self.playlist_tracks_page(&playlist).await;
+            crate::app::release_memory();
+            let (page_tracks, next) = match result {
+                Ok(res) => res,
+                Err(err) => {
+                    tracing::warn!(playlist = %playlist, %err, "догрузка плейлиста в очередь не удалась — автодополнение остановлено");
+                    let mut guard = self.playlist_queue.lock().await;
+                    if let Some(session) = guard.as_mut().filter(|s| s.generation == generation) {
+                        session.exhausted = true;
+                        session.refill_in_flight = false;
+                    }
+                    drop(guard);
+                    self.playlist_refill_done.notify_waiters();
+                    return;
+                }
+            };
+
+            let mut guard = self.playlist_queue.lock().await;
+            let Some(session) = guard.as_mut().filter(|s| s.generation == generation) else {
+                drop(guard);
+                self.playlist_refill_done.notify_waiters();
+                return;
+            };
+
+            let mut appended = 0usize;
+            let mut seen = HashSet::new();
+            let (len, index) = self
+                .player
+                .with_queue(|q| {
+                    for track in page_tracks {
+                        if q.find_index(&track.id).is_some() || !seen.insert(track.id.clone()) {
+                            continue;
+                        }
+                        q.append(track);
+                        appended += 1;
+                    }
+                    (q.len(), q.current_index())
+                })
+                .await;
+
+            if appended > 0 {
+                self.emit(Event::QueueChanged { len, index });
+                session.exhausted = next.is_none();
+                session.refill_in_flight = false;
+                drop(guard);
+                self.playlist_refill_done.notify_waiters();
+                return;
+            }
+
+            if next.is_none() {
+                session.exhausted = true;
+                session.refill_in_flight = false;
+                drop(guard);
+                self.playlist_refill_done.notify_waiters();
+                return;
+            }
+
+            empty_nonterminal += 1;
+            if empty_nonterminal >= Self::PLAYLIST_MAX_EMPTY_NONTERMINAL {
+                session.exhausted = true;
+                session.refill_in_flight = false;
+                drop(guard);
+                self.playlist_refill_done.notify_waiters();
+                return;
+            }
+            drop(guard);
+        }
     }
 
     /// Поставить оценку треку: локально сразу, у провайдера — зеркало.
