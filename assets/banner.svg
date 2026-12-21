@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="184" viewBox="0 0 960 184" role="img" aria-label="custom-tui-music (tmus) — Lightweight Rust music daemon and TUI backed by mpv, YouTube Music, SoundCloud and Quickshell">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#131620"/>
+      <stop offset="58%" stop-color="#171a27"/>
+      <stop offset="100%" stop-color="#1c1929"/>
+    </linearGradient>
+    <linearGradient id="wordmark-grad" x1="-320" y1="0" x2="0" y2="0" gradientUnits="userSpaceOnUse" spreadMethod="repeat">
+      <stop offset="0%" stop-color="#f1f5f9"/>
+      <stop offset="28%" stop-color="#f1f5f9"/>
+      <stop offset="48%" stop-color="#fbc4a8"/>
+      <stop offset="66%" stop-color="#d8ccfe"/>
+      <stop offset="84%" stop-color="#f1f5f9"/>
+      <stop offset="100%" stop-color="#f1f5f9"/>
+      <animate attributeName="x1" from="-320" to="0" dur="6.2s" repeatCount="indefinite"/>
+      <animate attributeName="x2" from="0" to="320" dur="6.2s" repeatCount="indefinite"/>
+    </linearGradient>
+    <linearGradient id="accent-line" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#faa178"/>
+      <stop offset="52%" stop-color="#c4b5fd"/>
+      <stop offset="100%" stop-color="#89b4fa" stop-opacity="0.25"/>
+    </linearGradient>
+    <linearGradient id="banner-glint" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#faa178" stop-opacity="0"/>
+      <stop offset="35%" stop-color="#fde2d2" stop-opacity="0.88"/>
+      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.98"/>
+      <stop offset="75%" stop-color="#c4b5fd" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#89b4fa" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="eq-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#faa178"/>
+      <stop offset="52%" stop-color="#c4b5fd"/>
+      <stop offset="100%" stop-color="#89b4fa" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="slash-peach" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#faa178" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#faa178" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="slash-lilac" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#c4b5fd" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#c4b5fd" stop-opacity="0.03"/>
+    </linearGradient>
+    <linearGradient id="slash-blue" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#89b4fa" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#89b4fa" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="slash-edge-lilac" x1="0" y1="-184" x2="0" y2="0" gradientUnits="userSpaceOnUse" spreadMethod="repeat">
+      <stop offset="0%" stop-color="#c4b5fd" stop-opacity="0.18"/>
+      <stop offset="45%" stop-color="#c4b5fd" stop-opacity="0.24"/>
+      <stop offset="58%" stop-color="#ede9fe" stop-opacity="0.72"/>
+      <stop offset="72%" stop-color="#c4b5fd" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#c4b5fd" stop-opacity="0.18"/>
+      <animate attributeName="y1" from="-184" to="0" dur="7s" repeatCount="indefinite"/>
+      <animate attributeName="y2" from="0" to="184" dur="7s" repeatCount="indefinite"/>
+    </linearGradient>
+    <linearGradient id="slash-edge-peach" x1="0" y1="-184" x2="0" y2="0" gradientUnits="userSpaceOnUse" spreadMethod="repeat">
+      <stop offset="0%" stop-color="#faa178" stop-opacity="0.28"/>
+      <stop offset="42%" stop-color="#faa178" stop-opacity="0.34"/>
+      <stop offset="56%" stop-color="#ffe4d6" stop-opacity="0.86"/>
+      <stop offset="70%" stop-color="#faa178" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#faa178" stop-opacity="0.28"/>
+      <animate attributeName="y1" from="-184" to="0" dur="7s" begin="1.8s" repeatCount="indefinite"/>
+      <animate attributeName="y2" from="0" to="184" dur="7s" begin="1.8s" repeatCount="indefinite"/>
+    </linearGradient>
+    <clipPath id="card-clip">
+      <rect x="0.5" y="0.5" width="959" height="183" rx="14"/>
+    </clipPath>
+    <clipPath id="banner-rule-clip">
+      <rect x="42" y="154" width="372" height="2" rx="1"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#card-clip)">
+    <rect x="0" y="0" width="960" height="184" fill="url(#bg)"/>
+    <!-- Subtle geometric grid dots -->
+    <g fill="#3a4158" fill-opacity="0.35">
+      <circle cx="48" cy="34" r="1"/><circle cx="72" cy="34" r="1"/><circle cx="96" cy="34" r="1"/>
+      <circle cx="48" cy="58" r="1"/><circle cx="72" cy="58" r="1"/><circle cx="96" cy="58" r="1"/>
+    </g>
+    <!-- Diagonal parallax slashes framed behind equalizer & right telemetry -->
+    <polygon points="564,0 612,0 526,184 478,184" fill="url(#slash-blue)"/>
+    <polygon points="622,0 680,0 594,184 536,184" fill="url(#slash-lilac)"/>
+    <polygon points="690,0 744,0 658,184 604,184" fill="url(#slash-peach)"/>
+    <line x1="622" y1="0" x2="536" y2="184" stroke="url(#slash-edge-lilac)" stroke-width="1.2"/>
+    <line x1="690" y1="0" x2="604" y2="184" stroke="url(#slash-edge-peach)" stroke-width="1.4"/>
+    <!-- Live animated audio-spectrum equalizer -->
+    <g opacity="0.92">
+      <rect x="468" y="146" width="141" height="1.5" rx="0.75" fill="#3a4158" fill-opacity="0.7"/>
+      <rect x="472.0" y="108.0" width="6.0" height="34" rx="3.0" fill="url(#eq-grad)"><animate attributeName="height" values="14;52;34;14" dur="1.35s" begin="0.00s" repeatCount="indefinite"/><animate attributeName="y" values="128.0;90.0;108.0;128.0" dur="1.35s" begin="0.00s" repeatCount="indefinite"/></rect>
+      <rect x="482.5" y="94.0" width="6.0" height="48" rx="3.0" fill="url(#eq-grad)"><animate attributeName="height" values="18;72;48;18" dur="1.15s" begin="0.14s" repeatCount="indefinite"/><animate attributeName="y" values="124.0;70.0;94.0;124.0" dur="1.15s" begin="0.14s" repeatCount="indefinite"/></rect>
+      <rect x="493.0" y="112.0" width="6.0" height="30" rx="3.0" fill="url(#eq-grad)"><animate attributeName="height" values="12;58;30;12" dur="1.48s" begin="0.28s" repeatCount="indefinite"/><animate attributeName="y" values="130.0;84.0;112.0;130.0" dur="1.48s" begin="0.28s" repeatCount="indefinite"/></rect>
+      <rect x="503.5" y="86.0" width="6.0" height="56" rx="3.0" fill="url(#eq-grad)"><animate attributeName="height" values="22;80;56;22" dur="1.05s" begin="0.08s" repeatCount="indefinite"/><animate attributeName="y" values="120.0;62.0;86.0;120.0" dur="1.05s" begin="0.08s" repeatCount="indefinite"/></rect>
+      <rect x="514.0" y="100.0" width="6.0" height="42" rx="3.0" fill="url(#eq-grad)"><animate attributeName="height" values="16;66;42;16" dur="1.28s" begin="0.36s" repeatCount="indefinite"/><animate attributeName="y" values="126.0;76.0;100.0;126.0" dur="1.28s" begin="0.36s" repeatCount="indefinite"/></rect>
+      <rect x="524.5" y="80.0" width="6.0" height="62" rx="3.0" fill="url(#eq-grad)"><animate attributeName="height" values="24;86;62;24" dur="1.18s" begin="0.20s" repeatCount="indefinite"/><animate attributeName="y" values="118.0;56.0;80.0;118.0" dur="1.18s" begin="0.20s" repeatCount="indefinite"/></rect>
+      <rect x="535.0" y="104.0" width="6.0" height="38" rx="3.0" fill="url(#eq-grad)"><animate attributeName="height" values="14;62;38;14" dur="1.42s" begin="0.44s" repeatCount="indefinite"/><animate attributeName="y" values="128.0;80.0;104.0;128.0" dur="1.42s" begin="0.44s" repeatCount="indefinite"/></rect>
+      <rect x="545.5" y="90.0" width="6.0" height="52" rx="3.0" fill="url(#eq-grad)"><animate attributeName="height" values="20;76;52;20" dur="1.12s" begin="0.12s" repeatCount="indefinite"/><animate attributeName="y" values="122.0;66.0;90.0;122.0" dur="1.12s" begin="0.12s" repeatCount="indefinite"/></rect>
+      <rect x="556.0" y="98.0" width="6.0" height="44" rx="3.0" fill="url(#eq-grad)"><animate attributeName="height" values="16;68;44;16" dur="1.32s" begin="0.30s" repeatCount="indefinite"/><animate attributeName="y" values="126.0;74.0;98.0;126.0" dur="1.32s" begin="0.30s" repeatCount="indefinite"/></rect>
+      <rect x="566.5" y="84.0" width="6.0" height="58" rx="3.0" fill="url(#eq-grad)"><animate attributeName="height" values="22;82;58;22" dur="1.08s" begin="0.04s" repeatCount="indefinite"/><animate attributeName="y" values="120.0;60.0;84.0;120.0" dur="1.08s" begin="0.04s" repeatCount="indefinite"/></rect>
+      <rect x="577.0" y="106.0" width="6.0" height="36" rx="3.0" fill="url(#eq-grad)"><animate attributeName="height" values="14;56;36;14" dur="1.45s" begin="0.38s" repeatCount="indefinite"/><animate attributeName="y" values="128.0;86.0;106.0;128.0" dur="1.45s" begin="0.38s" repeatCount="indefinite"/></rect>
+      <rect x="587.5" y="96.0" width="6.0" height="46" rx="3.0" fill="url(#eq-grad)"><animate attributeName="height" values="18;66;46;18" dur="1.22s" begin="0.22s" repeatCount="indefinite"/><animate attributeName="y" values="124.0;76.0;96.0;124.0" dur="1.22s" begin="0.22s" repeatCount="indefinite"/></rect>
+      <rect x="598.0" y="114.0" width="6.0" height="28" rx="3.0" fill="url(#eq-grad)"><animate attributeName="height" values="12;48;28;12" dur="1.38s" begin="0.10s" repeatCount="indefinite"/><animate attributeName="y" values="130.0;94.0;114.0;130.0" dur="1.38s" begin="0.10s" repeatCount="indefinite"/></rect>
+    </g>
+    <!-- Left accent rail -->
+    <rect x="0" y="28" width="4" height="128" rx="2" fill="#faa178">
+      <animate attributeName="opacity" values="0.72;1;0.72" dur="4.2s" repeatCount="indefinite"/>
+    </rect>
+    <!-- Top kicker -->
+    <text x="42" y="48" fill="#faa178" font-family="'JetBrains Mono','Fira Code',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="600" letter-spacing="2.2">WAYLAND MUSIC DAEMON  ·  52 MiB PSS</text>
+    <!-- Main display wordmark + repo pill -->
+    <text x="40" y="106" fill="url(#wordmark-grad)" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="50" font-weight="800" letter-spacing="-1.0"><tspan fill="#faa178">&gt;<animate attributeName="fill" values="#faa178;#ffd1b8;#f5c2e7;#faa178" dur="4.2s" repeatCount="indefinite"/><animate attributeName="fill-opacity" values="0.78;1;0.78" dur="4.2s" repeatCount="indefinite"/></tspan>tmus</text>
+    <rect x="206" y="75" width="146" height="24" rx="6" fill="#1d2233" stroke="#353d56"/>
+    <text x="279" y="91" fill="#c4b5fd" font-family="'JetBrains Mono','Fira Code',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="600" text-anchor="middle">custom-tui-music</text>
+    <!-- Subtitle -->
+    <text x="42" y="138" fill="#9ca3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14" font-weight="500">YouTube Music  ·  SoundCloud  ·  8 GiB Offline Cache</text>
+    <!-- Accent hairline with luminous sweep -->
+    <rect x="42" y="154" width="372" height="2" rx="1" fill="url(#accent-line)"/>
+    <g clip-path="url(#banner-rule-clip)">
+      <rect x="-90" y="154" width="128" height="2" rx="1" fill="url(#banner-glint)">
+        <animate attributeName="x" values="-90;430;430" keyTimes="0;0.66;1" calcMode="spline" keySplines="0.4 0 0.2 1;0 0 1 1" dur="5.6s" repeatCount="indefinite"/>
+      </rect>
+    </g>
+    <!-- Right telemetry specs on clean dark surface -->
+    <g font-family="'JetBrains Mono','Fira Code',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="600" text-anchor="end">
+      <text x="922" y="54" fill="#f1f5f9">RUST <tspan fill="#9ca3b8" font-weight="400">DAEMON + TUI</tspan></text>
+      <text x="922" y="96" fill="#f1f5f9">MPV + YT-DLP <tspan fill="#9ca3b8" font-weight="400">+ INNERTUBE</tspan></text>
+      <text x="922" y="138" fill="#f1f5f9">QUICKSHELL <tspan fill="#9ca3b8" font-weight="400">· MPRIS2</tspan></text>
+    </g>
+  </g>
+  <rect x="0.5" y="0.5" width="959" height="183" rx="14" fill="none" stroke="#2d3347"/>
+</svg>

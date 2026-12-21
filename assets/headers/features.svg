@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="46" viewBox="0 0 880 46" role="img" aria-label="FEATURES — MULTI-PROVIDER · OFFLINE CACHE · 10-BAND ISO EQ">
+  <defs>
+    <linearGradient id="title-02" x1="-220" y1="0" x2="0" y2="0" gradientUnits="userSpaceOnUse" spreadMethod="repeat">
+      <stop offset="0%" stop-color="#f1f5f9"/>
+      <stop offset="28%" stop-color="#c4b5fd"/>
+      <stop offset="48%" stop-color="#89b4fa"/>
+      <stop offset="72%" stop-color="#f1f5f9"/>
+      <stop offset="100%" stop-color="#f1f5f9"/>
+      <animate attributeName="x1" from="-220" to="0" dur="6s" repeatCount="indefinite"/>
+      <animate attributeName="x2" from="0" to="220" dur="6s" repeatCount="indefinite"/>
+    </linearGradient>
+    <linearGradient id="rule-02" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#c4b5fd" stop-opacity="0.78"/>
+      <stop offset="60%" stop-color="#89b4fa" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#2d3347" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="glint-02" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#c4b5fd" stop-opacity="0"/>
+      <stop offset="35%" stop-color="#c4b5fd" stop-opacity="0.9"/>
+      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.98"/>
+      <stop offset="75%" stop-color="#89b4fa" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#89b4fa" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="rule-clip-02">
+      <rect x="60" y="36" width="240" height="1.5" rx="0.75"/>
+    </clipPath>
+  </defs>
+  <rect x="0.5" y="0.5" width="879" height="45" rx="10" fill="#141722" stroke="#2a3044"/>
+  <rect x="1" y="9" width="3.5" height="28" rx="1.75" fill="#c4b5fd">
+    <animate attributeName="opacity" values="0.65;1;0.65" dur="4s" repeatCount="indefinite"/>
+  </rect>
+  <rect x="16" y="11" width="32" height="24" rx="6" fill="#1d2233" stroke="#c4b5fd" stroke-opacity="0.55">
+    <animate attributeName="stroke-opacity" values="0.38;0.88;0.38" dur="4s" repeatCount="indefinite"/>
+  </rect>
+  <text x="32" y="27" fill="#c4b5fd" font-family="'JetBrains Mono','Fira Code',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" font-weight="700" text-anchor="middle">02<animate attributeName="fill-opacity" values="0.78;1;0.78" dur="4s" repeatCount="indefinite"/></text>
+  <text x="60" y="28.5" fill="url(#title-02)" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15.5" font-weight="700" letter-spacing="2.2">FEATURES</text>
+  <text x="860" y="27" fill="#8b94ab" font-family="'JetBrains Mono','Fira Code',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5" font-weight="500" letter-spacing="1.1" text-anchor="end">MULTI-PROVIDER · OFFLINE CACHE · 10-BAND ISO EQ</text>
+  <rect x="60" y="36" width="240" height="1.5" rx="0.75" fill="url(#rule-02)"/>
+  <g clip-path="url(#rule-clip-02)">
+    <rect x="-32" y="36" width="88" height="1.5" rx="0.75" fill="url(#glint-02)">
+      <animate attributeName="x" values="-32;316;316" keyTimes="0;0.64;1" calcMode="spline" keySplines="0.4 0 0.2 1;0 0 1 1" dur="4.8s" repeatCount="indefinite"/>
+    </rect>
+  </g>
+</svg>
