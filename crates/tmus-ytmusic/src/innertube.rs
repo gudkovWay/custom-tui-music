@@ -50,13 +50,13 @@ const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KH
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Предел страниц продолжений.
-///
-/// Число страниц не замерялось: в библиотеке хозяина 18 плейлистов, а
-/// лайков много. Предел взят с запасом (десяток страниц — порядка тысячи
-/// записей) и жёстко: без него обход библиотеки тянулся бы минутами, а
-/// пользователь в это время видел бы пустой список.
+/// Предел страниц продолжений для browse (библиотека, плейлисты).
 const MAX_PAGES: usize = 10;
+
+/// Поиск читает только первую страницу (~20 результатов, как у SoundCloud):
+/// обход 10 продолжений занимал ~5.4 с и заваливал выдачу хвостом из 200
+/// нерелевантных треков других артистов.
+const SEARCH_MAX_PAGES: usize = 1;
 
 /// Провайдер для сообщений об ошибках.
 const PROVIDER: ProviderId = ProviderId::YTMUSIC;
@@ -253,19 +253,24 @@ impl InnerTube {
         Ok(pages)
     }
 
-    /// Поиск со всеми продолжениями, но не глубже [`MAX_PAGES`].
+    /// Поиск с ограничением числа страниц [`SEARCH_MAX_PAGES`].
     pub async fn search_pages(&self, query: &str, kind: SearchKind) -> Result<Vec<Value>> {
         let first = self.search(query, kind).await?;
-        self.continuations("search", first).await
+        self.continuations_limited("search", first, SEARCH_MAX_PAGES).await
     }
 
     /// Обход продолжений: эндпоинт тот же, тело — только токен.
-    async fn continuations(&self, endpoint: &str, first: Value) -> Result<Vec<Value>> {
+    async fn continuations_limited(
+        &self,
+        endpoint: &str,
+        first: Value,
+        max_pages: usize,
+    ) -> Result<Vec<Value>> {
         let mut token = parse::continuation_token(&first);
         let mut pages = vec![first];
         let mut seen = std::collections::HashSet::new();
 
-        while pages.len() < MAX_PAGES {
+        while pages.len() < max_pages {
             let Some(current) = token.take() else {
                 break;
             };

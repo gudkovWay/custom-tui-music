@@ -20,12 +20,14 @@ use tmus_core::model::{
     eq_presets, LoopMode, PlaybackStatus, PlaylistId, Track, TrackId, EQ_GAIN_LIMIT_DB,
 };
 use tmus_core::paths::Paths;
-use tmus_core::protocol::{Ack, CatalogSource, Cmd, Event, Payload, QueueView};
+use tmus_core::protocol::{Ack, ArtistResolved, CatalogSource, Cmd, Event, Payload, QueueView};
 use tmus_player::Player;
 use tmus_provider::Registry;
 use tokio::sync::broadcast;
 
-use crate::catalog::{resolve_catalog_source, HomeCache, PlaylistQueueSession, RadioSession};
+use crate::catalog::{
+    resolve_catalog_source, ArtistCache, HomeCache, PlaylistQueueSession, RadioSession,
+};
 use crate::filler;
 
 /// Сколько событий держится в шине для отстающего подписчика.
@@ -56,6 +58,8 @@ pub struct App {
     /// параллельные `Cmd::Home` сливаются в один сетевой заход
     /// (single-flight).
     pub(crate) home_cache: tokio::sync::Mutex<Option<HomeCache>>,
+    /// Кэш профилей артистов с TTL и курсорами догрузки треков.
+    pub(crate) artist_cache: tokio::sync::Mutex<ArtistCache>,
     /// Активная радио-сессия (`Cmd::PlayRadio`): провайдер, сид, курсор
     /// догрузки и флаги исчерпания/догрузки. tokio-замок: берётся в
     /// вахтёре и в обработчиках команд, сетевой заход идёт мимо него.
@@ -123,6 +127,7 @@ impl App {
             auth_events: std::sync::Mutex::new(std::collections::HashMap::new()),
             catalog_source: std::sync::Mutex::new(catalog_source),
             home_cache: tokio::sync::Mutex::new(None),
+            artist_cache: tokio::sync::Mutex::new(ArtistCache::default()),
             radio: tokio::sync::Mutex::new(None),
             liked_pager: tokio::sync::Mutex::new(()),
             radio_generation: std::sync::atomic::AtomicU64::new(0),
@@ -478,6 +483,27 @@ impl App {
                 release_memory();
                 Ok(Payload::Results(out))
             }
+            Cmd::SearchMulti { query, kinds, provider } => {
+                let out = self.search_multi(&query, &kinds, provider.as_deref()).await?;
+                release_memory();
+                Ok(Payload::Results(out))
+            }
+            Cmd::Artist { artist, refresh } => {
+                let out = self.artist(&artist, refresh).await?;
+                release_memory();
+                Ok(Payload::Artist(out))
+            }
+            Cmd::ArtistTracksMore { artist } => {
+                let (tracks, next) = self.artist_tracks_more(&artist).await?;
+                release_memory();
+                Ok(Payload::TracksPage { tracks, next })
+            }
+            Cmd::ArtistResolve { track, name, provider } => {
+                let artist = self
+                    .artist_resolve(track.as_ref(), name.as_deref(), provider.as_deref())
+                    .await?;
+                Ok(Payload::ArtistResolved(ArtistResolved { artist }))
+            }
             Cmd::Library { provider } => {
                 let out = self.library(provider.as_deref()).await?;
                 release_memory();
@@ -789,6 +815,9 @@ impl App {
                 duration: None,
                 art_url: None,
                 page_url: None,
+                artist_id: None,
+                artist_refs: Vec::new(),
+                album_id: None,
             });
             out.push(track);
         }
@@ -889,10 +918,27 @@ mod tests {
         }
         async fn search(
             &self,
-            _query: &str,
-            _kind: tmus_core::model::SearchKind,
+            query: &str,
+            kind: tmus_core::model::SearchKind,
         ) -> Result<Vec<tmus_core::model::SearchResult>, ProviderError> {
-            Ok(Vec::new())
+            self.record(&format!("search:{kind:?}:{query}"));
+            match kind {
+                tmus_core::model::SearchKind::Artists => Ok(vec![
+                    tmus_core::model::SearchResult::Artist {
+                        provider: self.id,
+                        id: "UCexact".into(),
+                        name: query.to_owned(),
+                        art_url: Some("https://img/artist.jpg".into()),
+                        subtitle: Some("478K subscribers".into()),
+                    },
+                ]),
+                tmus_core::model::SearchKind::Tracks => {
+                    Ok(vec![tmus_core::model::SearchResult::Track(sample_track(
+                        &TrackId::new(self.id, "s1"),
+                    ))])
+                }
+                _ => Ok(Vec::new()),
+            }
         }
         async fn playlists(&self) -> Result<Vec<tmus_core::model::Playlist>, ProviderError> {
             Ok(Vec::new())
@@ -1002,6 +1048,49 @@ mod tests {
             self.record(&format!("delete:{playlist}"));
             Ok(())
         }
+        async fn artist(
+            &self,
+            artist: &tmus_core::model::ArtistId,
+        ) -> Result<tmus_core::model::ArtistProfile, ProviderError> {
+            self.record(&format!("artist:{artist}"));
+            let pages = self.pages.lock().expect("pages");
+            let top_tracks = pages.first().cloned().unwrap_or_default();
+            let tracks_next = (pages.len() > 1).then(|| "1".to_owned());
+            let radio_seed = top_tracks.first().map(|t| t.id.clone());
+            Ok(tmus_core::model::ArtistProfile {
+                id: artist.clone(),
+                name: "daryana".into(),
+                avatar_url: Some("https://img/avatar.jpg".into()),
+                banner_url: None,
+                subtitle: Some("478K subscribers".into()),
+                description: None,
+                page_url: None,
+                top_tracks,
+                releases: Vec::new(),
+                related_artists: Vec::new(),
+                all_tracks_playlist: None,
+                tracks_next,
+                radio_seed,
+            })
+        }
+        async fn artist_tracks_page(
+            &self,
+            artist: &tmus_core::model::ArtistId,
+            cursor: Option<&str>,
+        ) -> Result<tmus_provider::TrackPage, ProviderError> {
+            let Some(token) = cursor else {
+                return Ok(tmus_provider::TrackPage { tracks: Vec::new(), next: None });
+            };
+            self.record(&format!("artist_more:{artist}:{token}"));
+            let idx: usize = token.parse().map_err(|_| ProviderError::Format {
+                provider: self.id,
+                reason: format!("bad cursor {token}"),
+            })?;
+            let pages = self.pages.lock().expect("pages");
+            let tracks = pages.get(idx).cloned().unwrap_or_default();
+            let next = (idx + 1 < pages.len()).then(|| (idx + 1).to_string());
+            Ok(tmus_provider::TrackPage { tracks, next })
+        }
     }
 
     #[async_trait::async_trait]
@@ -1064,6 +1153,9 @@ mod tests {
             duration: None,
             art_url: None,
             page_url: None,
+            artist_id: None,
+            artist_refs: Vec::new(),
+            album_id: None,
         }
     }
 
@@ -2232,5 +2324,133 @@ mod tests {
         app.maybe_refill_playlist().await;
         tokio::task::yield_now().await;
         assert_eq!(app.player.state().await.queue_len, 1);
+    }
+
+    #[tokio::test]
+    async fn artist_caches_profile_hydrates_tracks_and_paginates_deduped() {
+        let (app, provider, _dir) = app_full(false, false).await;
+        // Page 0: v0, v1; Page 1: v1 (dup), v2 (new)
+        provider.set_pages(vec![page_of(0, 2), page_of(1, 2)]);
+        let aid = tmus_core::model::ArtistId::new(ProviderId::YTMUSIC, "UCT5FQ");
+
+        let first = match app
+            .handle(Cmd::Artist { artist: aid.clone(), refresh: false })
+            .await
+            .expect("artist")
+        {
+            Payload::Artist(p) => p,
+            other => panic!("expected Artist, got {other:?}"),
+        };
+        assert_eq!(first.top_tracks.len(), 2);
+        assert!(first.tracks_next.is_some());
+        // top_tracks hydrated into SQLite immediately
+        assert!(app
+            .with_cache(|c| c.track(&TrackId::new(ProviderId::YTMUSIC, "v0")))
+            .expect("db")
+            .is_some());
+
+        // Second call within TTL hits cache without calling provider again
+        let _cached = app
+            .handle(Cmd::Artist { artist: aid.clone(), refresh: false })
+            .await
+            .expect("cached artist");
+        assert_eq!(
+            provider.calls().iter().filter(|c| c.starts_with("artist:")).count(),
+            1
+        );
+
+        // ArtistTracksMore deduplicates v1 and returns only v2, then exhausts cursor
+        let (more, next) = match app
+            .handle(Cmd::ArtistTracksMore { artist: aid.clone() })
+            .await
+            .expect("artist tracks more")
+        {
+            Payload::TracksPage { tracks, next } => (tracks, next),
+            other => panic!("expected TracksPage, got {other:?}"),
+        };
+        assert_eq!(more.iter().map(|t| t.id.id.as_str()).collect::<Vec<_>>(), vec!["v2"]);
+        assert_eq!(next, None);
+
+        // Explicit refresh bypasses TTL
+        let _refreshed = app
+            .handle(Cmd::Artist { artist: aid, refresh: true })
+            .await
+            .expect("refresh artist");
+        assert_eq!(
+            provider.calls().iter().filter(|c| c.starts_with("artist:")).count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn artist_resolve_uses_cached_artist_id_or_falls_back_to_search() {
+        let (app, provider, _dir) = app_full(false, false).await;
+        let tid = TrackId::new(ProviderId::YTMUSIC, "t_with_id");
+        let mut t = sample_track(&tid);
+        t.artists = vec!["daryana".into()];
+        t.artist_id = Some("UCT5FQ".into());
+        app.with_cache(|c| c.put_tracks(std::slice::from_ref(&t)))
+            .expect("cache track");
+
+        // Cache hit: zero network calls
+        let resolved = match app
+            .handle(Cmd::ArtistResolve {
+                track: Some(tid),
+                name: None,
+                provider: None,
+            })
+            .await
+            .expect("resolve cached")
+        {
+            Payload::ArtistResolved(r) => r.artist,
+            other => panic!("expected ArtistResolved, got {other:?}"),
+        };
+        assert_eq!(resolved.id.id, "UCT5FQ");
+        assert_eq!(resolved.name, "daryana");
+        assert!(provider.calls().is_empty());
+
+        // Fallback by name when track lacks artist_id
+        let legacy_id = TrackId::new(ProviderId::YTMUSIC, "t_legacy");
+        let mut legacy = sample_track(&legacy_id);
+        legacy.artists = vec!["daryana".into()];
+        app.with_cache(|c| c.put_tracks(std::slice::from_ref(&legacy)))
+            .expect("cache legacy");
+        let fallback = match app
+            .handle(Cmd::ArtistResolve {
+                track: Some(legacy_id),
+                name: None,
+                provider: None,
+            })
+            .await
+            .expect("resolve fallback")
+        {
+            Payload::ArtistResolved(r) => r.artist,
+            other => panic!("expected ArtistResolved, got {other:?}"),
+        };
+        assert_eq!(fallback.id.id, "UCexact");
+        assert_eq!(fallback.name, "daryana");
+    }
+
+    #[tokio::test]
+    async fn search_multi_combines_kinds_in_order() {
+        let (app, _provider, _dir) = app_full(false, false).await;
+        let results = match app
+            .handle(Cmd::SearchMulti {
+                query: "daryana".into(),
+                kinds: vec![
+                    tmus_core::model::SearchKind::Tracks,
+                    tmus_core::model::SearchKind::Artists,
+                ],
+                provider: None,
+            })
+            .await
+            .expect("search multi")
+        {
+            Payload::Results(r) => r,
+            other => panic!("expected Results, got {other:?}"),
+        };
+        assert_eq!(results.len(), 2);
+        assert!(matches!(results[0], tmus_core::model::SearchResult::Track(_)));
+        assert!(matches!(results[1], tmus_core::model::SearchResult::Artist { .. }));
     }
 }

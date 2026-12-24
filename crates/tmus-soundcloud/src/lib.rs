@@ -28,8 +28,8 @@ use tmus_core::config::Config;
 use tmus_core::cookies::CookieSource;
 use tmus_core::error::CoreError;
 use tmus_core::model::{
-    AuthStatus, CatalogCapabilities, HomePage, Playlist, PlaylistId, ProviderId, Rating,
-    SearchKind, SearchResult, StreamSource, Track, TrackId,
+    ArtistId, ArtistProfile, ArtistSummary, AuthStatus, CatalogCapabilities, HomePage, Playlist,
+    PlaylistId, ProviderId, Rating, SearchKind, SearchResult, StreamSource, Track, TrackId,
 };
 use tmus_provider::ytdlp::{YtDlp, YtDlpRequest};
 use tmus_provider::{
@@ -165,7 +165,11 @@ impl Catalog for SoundCloud {
 
     async fn search(&self, query: &str, kind: SearchKind) -> Result<Vec<SearchResult>> {
         let page = self.api.search(query, kind).await?;
-        let found = parse::search_results(&page);
+        let found = if kind == SearchKind::Artists {
+            parse::search_artists_ranked(&page)
+        } else {
+            parse::search_results(&page)
+        };
         // Вид уже отфильтрован сервисом (отдельный эндпоинт), но отбор
         // дублируется: ответ без учёта вида не должен подсунуть TUI
         // артистов в список треков.
@@ -221,7 +225,15 @@ impl Catalog for SoundCloud {
         let (tracks, next) = match cursor {
             None => {
                 let page = self.api.playlist(&playlist.id).await?;
-                parse::playlist_tracks(&page)
+                let (mut tracks, stub_ids) = parse::playlist_tracks_with_stubs(&page);
+                if !stub_ids.is_empty() {
+                    for chunk in stub_ids.chunks(50) {
+                        if let Ok(hydrated) = self.api.tracks_by_ids(chunk).await {
+                            tracks.extend(parse::tracks_array(&hydrated));
+                        }
+                    }
+                }
+                (tracks, None)
             }
             Some(url) => {
                 let page = self.api.get_url(url).await?;
@@ -353,6 +365,70 @@ impl Catalog for SoundCloud {
         }
         self.api.delete_playlist(&playlist.id).await
     }
+
+    async fn artist(&self, artist: &ArtistId) -> Result<ArtistProfile> {
+        if artist.provider != self.id {
+            return Err(ProviderError::Format {
+                provider: self.id,
+                reason: format!("чужой провайдер артиста: {}", artist.provider),
+            });
+        }
+        api::validate_sc_id(&artist.id)?;
+        let id = artist.id.as_str();
+        let (user_res, top_res, tracks_res, albums_res, playlists_res, related_res) = tokio::join!(
+            self.api.user(id),
+            self.api.user_toptracks(id, 20),
+            self.api.user_tracks(id, 20),
+            self.api.user_albums(id, 20),
+            self.api.user_playlists(id, 20),
+            self.api.user_related_artists(id, 12),
+        );
+        let user = user_res?;
+        let top = top_res.ok();
+        let tracks = tracks_res.ok();
+        let albums = albums_res.ok();
+        let playlists = playlists_res.ok();
+        let related = related_res.ok();
+        parse::artist_profile(
+            &user,
+            top.as_ref(),
+            tracks.as_ref(),
+            albums.as_ref(),
+            playlists.as_ref(),
+            related.as_ref(),
+        )
+        .ok_or_else(|| ProviderError::Format {
+            provider: self.id,
+            reason: format!("профиль артиста {} не разобрался", artist.id),
+        })
+    }
+
+    async fn artist_tracks_page(
+        &self,
+        artist: &ArtistId,
+        cursor: Option<&str>,
+    ) -> Result<TrackPage> {
+        if artist.provider != self.id {
+            return Err(ProviderError::Format {
+                provider: self.id,
+                reason: format!("чужой провайдер артиста: {}", artist.provider),
+            });
+        }
+        let Some(url) = cursor else {
+            return Ok(TrackPage { tracks: Vec::new(), next: None });
+        };
+        let page = self.api.get_url(url).await?;
+        let (tracks, next) = parse::collection_page(&page);
+        Ok(TrackPage { tracks, next })
+    }
+
+    async fn track_artist(&self, track: &TrackId) -> Result<Option<ArtistSummary>> {
+        if track.provider != self.id {
+            return Err(ProviderError::NoSuchTrack(track.clone()));
+        }
+        let page = self.api.track_meta(&track.id).await?;
+        Ok(page.get("user").and_then(parse::artist_summary))
+    }
 }
 
 #[async_trait]
@@ -458,6 +534,9 @@ mod tests {
             duration: None,
             art_url: None,
             page_url: None,
+            artist_id: None,
+            artist_refs: Vec::new(),
+            album_id: None,
         });
         let pl = SearchResult::Playlist(Playlist {
             id: PlaylistId::new(ProviderId::SOUNDCLOUD, "2"),
@@ -470,6 +549,8 @@ mod tests {
             provider: ProviderId::SOUNDCLOUD,
             id: "3".into(),
             name: "a".into(),
+            art_url: None,
+            subtitle: None,
         };
 
         assert!(matches_kind(&track, SearchKind::Tracks));

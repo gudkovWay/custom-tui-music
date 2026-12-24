@@ -15,8 +15,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    CatalogCapabilities, EqState, HomePage, LoopMode, PlaybackStatus, PlaylistId, Rating,
-    SearchKind, SearchResult, Track, TrackId,
+    ArtistId, ArtistProfile, ArtistSummary, CatalogCapabilities, EqState, HomePage, LoopMode,
+    PlaybackStatus, PlaylistId, Rating, SearchKind, SearchResult, Track, TrackId,
 };
 
 /// `id`, после которого соединение переходит в режим потока событий.
@@ -106,6 +106,25 @@ pub enum Cmd {
     Providers,
     /// `provider = None` — искать во всех подключённых сразу.
     Search { query: String, kind: SearchKind, provider: Option<String> },
+    /// Параллельный поиск по нескольким видам за один IPC-вызов.
+    SearchMulti { query: String, kinds: Vec<SearchKind>, provider: Option<String> },
+    /// Профиль артиста (шапка, популярные треки, релизы, похожие).
+    Artist {
+        artist: ArtistId,
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Следующая страница треков артиста по сохранённому курсору демона.
+    ArtistTracksMore { artist: ArtistId },
+    /// Найти `ArtistSummary` по треку (из кэша/провайдера) или по имени + провайдеру.
+    ArtistResolve {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        track: Option<TrackId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+    },
     /// Плейлисты библиотеки; `provider = None` — из всех.
     Library { provider: Option<String> },
     /// Состав плейлиста; refresh перечитывает первую страницу, минуя TTL.
@@ -251,9 +270,21 @@ pub enum Payload {
     /// Ответ на `PlaylistCreate`: id нового плейлиста, по которому его
     /// можно сразу пополнять и открывать.
     PlaylistCreated { playlist: PlaylistId },
+    /// Полный профиль артиста (уникальный набор полей + `deny_unknown_fields`).
+    Artist(ArtistProfile),
+    /// Ответ на `ArtistResolve`: краткая карточка найденного артиста.
+    ArtistResolved(ArtistResolved),
     Providers(Vec<ProviderView>),
     Cache(CacheStats),
     Catalog(CatalogSource),
+}
+
+/// Обёртка ответа `ArtistResolve`: отдельный тип с `deny_unknown_fields`,
+/// чтобы untagged-десериализация `Payload` никогда не путала его с `Catalog`/`Ack`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtistResolved {
+    pub artist: ArtistSummary,
 }
 
 /// Ответ на команду без данных. Отдельный тип вместо `null`, чтобы
@@ -670,6 +701,9 @@ mod tests {
                 duration: None,
                 art_url: None,
                 page_url: None,
+                artist_id: None,
+                artist_refs: Vec::new(),
+                album_id: None,
             })],
         };
         let response = line(&Response::Ok { id: 31, ok: Payload::Home(HomePage {
@@ -786,6 +820,9 @@ mod tests {
             duration: None,
             art_url: None,
             page_url: None,
+            artist_id: None,
+            artist_refs: Vec::new(),
+            album_id: None,
         }
     }
 
@@ -887,5 +924,47 @@ mod tests {
         let search_cmd = Cmd::Search { query: "test".into(), kind: crate::model::SearchKind::Tracks, provider: None };
         assert!(matches!(search_cmd.normalize_payload(empty_tracks.clone()), Payload::Results(v) if v.is_empty()));
         assert!(matches!(Cmd::Library { provider: None }.normalize_payload(empty_tracks), Payload::Playlists(v) if v.is_empty()));
+    }
+
+    #[test]
+    fn artist_and_artist_resolved_payloads_survive_untagged() {
+        let profile = ArtistProfile {
+            id: ArtistId::new(ProviderId::YTMUSIC, "UC123"),
+            name: "daryana".into(),
+            avatar_url: Some("https://img/a.jpg".into()),
+            banner_url: None,
+            subtitle: Some("478K subscribers".into()),
+            description: None,
+            page_url: Some("https://music.youtube.com/channel/UC123".into()),
+            top_tracks: vec![track("t1")],
+            releases: vec![],
+            related_artists: vec![],
+            all_tracks_playlist: None,
+            tracks_next: Some("a0".into()),
+            radio_seed: Some(TrackId::new(ProviderId::YTMUSIC, "t1")),
+        };
+        let wire = line(&Response::Ok { id: 50, ok: Payload::Artist(profile.clone()) });
+        match serde_json::from_str::<Frame>(&wire).expect("parse artist") {
+            Frame::Response(Response::Ok { id: 50, ok: Payload::Artist(back) }) => {
+                assert_eq!(back, profile);
+            }
+            other => panic!("artist payload degraded: {other:?}"),
+        }
+
+        let resolved = ArtistResolved {
+            artist: ArtistSummary {
+                id: ArtistId::new(ProviderId::SOUNDCLOUD, "1464335983"),
+                name: "daryana".into(),
+                art_url: None,
+                subtitle: Some("1.6K followers · 8 tracks".into()),
+            },
+        };
+        let wire = line(&Response::Ok { id: 51, ok: Payload::ArtistResolved(resolved.clone()) });
+        match serde_json::from_str::<Frame>(&wire).expect("parse artist resolved") {
+            Frame::Response(Response::Ok { id: 51, ok: Payload::ArtistResolved(back) }) => {
+                assert_eq!(back, resolved);
+            }
+            other => panic!("artist_resolved degraded: {other:?}"),
+        }
     }
 }

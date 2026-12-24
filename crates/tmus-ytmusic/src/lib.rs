@@ -27,8 +27,8 @@ use tmus_core::CoreError;
 use tmus_core::config::Config;
 use tmus_core::cookies::CookieSource;
 use tmus_core::model::{
-    AuthStatus, CatalogCapabilities, HomePage, Playlist, PlaylistId, ProviderId, RadioPage,
-    Rating, SearchKind, SearchResult, StreamSource, Track, TrackId,
+    ArtistId, ArtistProfile, AuthStatus, CatalogCapabilities, HomePage, Playlist, PlaylistId,
+    ProviderId, RadioPage, Rating, SearchKind, SearchResult, StreamSource, Track, TrackId,
 };
 use tmus_provider::ytdlp::{YtDlp, YtDlpRequest};
 use tmus_provider::{Account, Catalog, Provider, ProviderError, Resolver, Result, TrackPage};
@@ -523,6 +523,68 @@ impl Catalog for YtMusic {
             .expect("карта setVideoId не может быть отравлена")
             .retain(|(playlist_id, _), _| playlist_id != &playlist.id);
         Ok(())
+    }
+
+    async fn artist(&self, artist: &ArtistId) -> Result<ArtistProfile> {
+        if artist.provider != self.id {
+            return Err(ProviderError::Format {
+                provider: self.id,
+                reason: format!("чужой провайдер артиста: {}", artist.provider),
+            });
+        }
+        if artist.id.is_empty()
+            || artist
+                .id
+                .bytes()
+                .any(|b| matches!(b, b'/' | b'?' | b'#' | b'&' | b' ' | b'\r' | b'\n'))
+        {
+            return Err(ProviderError::Format {
+                provider: self.id,
+                reason: format!("недопустимый id артиста: {:?}", artist.id),
+            });
+        }
+        let page = self.tube.browse(&artist.id).await?;
+        parse::artist_profile(&artist.id, &page).ok_or_else(|| ProviderError::Format {
+            provider: self.id,
+            reason: format!("профиль артиста {} не разобрался", artist.id),
+        })
+    }
+
+    async fn artist_tracks_page(
+        &self,
+        artist: &ArtistId,
+        cursor: Option<&str>,
+    ) -> Result<TrackPage> {
+        if artist.provider != self.id {
+            return Err(ProviderError::Format {
+                provider: self.id,
+                reason: format!("чужой провайдер артиста: {}", artist.provider),
+            });
+        }
+        let Some(cursor) = cursor else {
+            return Ok(TrackPage { tracks: Vec::new(), next: None });
+        };
+        if let Some(pl_id) = cursor.strip_prefix("playlist:") {
+            let page = self
+                .playlist_tracks_page(&PlaylistId::new(self.id, pl_id), None)
+                .await?;
+            return Ok(TrackPage {
+                tracks: page.tracks,
+                next: page.next.map(|tok| format!("cont:{tok}")),
+            });
+        }
+        if let Some(token) = cursor.strip_prefix("cont:") {
+            let (page, next) = self.tube.browse_continue(token).await?;
+            let tracks = parse::playlist_entries(&page)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            return Ok(TrackPage {
+                tracks,
+                next: next.map(|tok| format!("cont:{tok}")),
+            });
+        }
+        Ok(TrackPage { tracks: Vec::new(), next: None })
     }
 }
 

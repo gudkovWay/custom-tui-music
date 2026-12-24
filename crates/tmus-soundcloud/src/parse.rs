@@ -10,10 +10,63 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tmus_core::model::{
-    CatalogShelf, Playlist, PlaylistId, ProviderId, SearchResult, Track, TrackId,
+    ArtistId, ArtistProfile, ArtistRef, ArtistRelease, ArtistSummary, CatalogShelf, Playlist,
+    PlaylistId, ProviderId, ReleaseKind, SearchResult, Track, TrackId,
 };
 
 const PROVIDER: ProviderId = ProviderId::SOUNDCLOUD;
+
+/// Поднять разрешение обложки/аватара SoundCloud (`-large.` → `-t500x500.`).
+/// `default_avatar_large.png` не трогаем — его `-t500x500` версия отдаёт 404.
+#[must_use]
+pub(crate) fn hi_res_art(url: &str) -> String {
+    if url.contains("default_avatar") {
+        url.to_owned()
+    } else {
+        url.replace("-large.", "-t500x500.")
+    }
+}
+
+fn format_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn artist_subtitle(v: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(followers) = v.get("followers_count").and_then(Value::as_u64) {
+        parts.push(format!("{} followers", format_count(followers)));
+    }
+    if let Some(tracks) = v.get("track_count").and_then(Value::as_u64) {
+        let label = if tracks == 1 { "track" } else { "tracks" };
+        parts.push(format!("{tracks} {label}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn extract_year_from_iso(v: &Value) -> Option<String> {
+    let raw = v
+        .get("release_date")
+        .and_then(Value::as_str)
+        .filter(|s| s.len() >= 4)
+        .or_else(|| {
+            v.get("display_date")
+                .and_then(Value::as_str)
+                .filter(|s| s.len() >= 4)
+        })
+        .or_else(|| {
+            v.get("created_at")
+                .and_then(Value::as_str)
+                .filter(|s| s.len() >= 4)
+        })?;
+    let year = &raw[..4];
+    (year.bytes().all(|b| b.is_ascii_digit())).then(|| year.to_owned())
+}
 
 /// Трек из объекта api-v2. Числовые id приходят числами — приводятся к
 /// строке, потому что [`TrackId`] хранит строку.
@@ -37,16 +90,21 @@ pub(crate) fn track(v: &Value) -> Option<Track> {
     let title = v.get("title")?.as_str()?.to_owned();
     let user = v.get("user")?;
     let artist = user.get("username")?.as_str()?.to_owned();
+    let artist_id = user.get("id").and_then(Value::as_u64).map(|n| n.to_string());
     let duration_ms = v.get("duration").and_then(Value::as_u64);
     let art_url = v
         .get("artwork_url")
         .and_then(Value::as_str)
         .or_else(|| user.get("avatar_url").and_then(Value::as_str))
-        .map(str::to_owned);
+        .map(hi_res_art);
     let page_url = v
         .get("permalink_url")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let artist_refs = vec![ArtistRef {
+        name: artist.clone(),
+        id: artist_id.clone(),
+    }];
     Some(Track {
         id: TrackId::new(PROVIDER, id),
         title,
@@ -55,6 +113,9 @@ pub(crate) fn track(v: &Value) -> Option<Track> {
         duration: duration_ms.map(Duration::from_millis),
         art_url,
         page_url,
+        artist_id,
+        artist_refs,
+        album_id: None,
     })
 }
 
@@ -68,7 +129,7 @@ pub(crate) fn playlist(v: &Value) -> Option<Playlist> {
         .get("artwork_url")
         .and_then(Value::as_str)
         .or_else(|| user.get("avatar_url").and_then(Value::as_str))
-        .map(str::to_owned);
+        .map(hi_res_art);
     Some(Playlist {
         id: PlaylistId::new(PROVIDER, id),
         title,
@@ -83,11 +144,63 @@ pub(crate) fn playlist(v: &Value) -> Option<Playlist> {
 pub(crate) fn artist(v: &Value) -> Option<SearchResult> {
     let id = v.get("id")?.as_u64()?.to_string();
     let name = v.get("username")?.as_str()?.to_owned();
+    let art_url = v
+        .get("avatar_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(hi_res_art);
+    let subtitle = artist_subtitle(v);
     Some(SearchResult::Artist {
         provider: PROVIDER,
         id,
         name,
+        art_url,
+        subtitle,
     })
+}
+
+/// Краткая карточка артиста (`ArtistSummary`) из объекта пользователя api-v2.
+#[must_use]
+pub(crate) fn artist_summary(v: &Value) -> Option<ArtistSummary> {
+    let id = v.get("id")?.as_u64()?.to_string();
+    let name = v.get("username")?.as_str()?.to_owned();
+    let art_url = v
+        .get("avatar_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(hi_res_art);
+    let subtitle = artist_subtitle(v);
+    Some(ArtistSummary {
+        id: ArtistId::new(PROVIDER, id),
+        name,
+        art_url,
+        subtitle,
+    })
+}
+
+/// Поиск артистов с приоритетом реальных музыкантов (`track_count > 0`)
+/// над пустыми профилями слушателей (`track_count == 0`).
+#[must_use]
+pub(crate) fn search_artists_ranked(value: &Value) -> Vec<SearchResult> {
+    let Some(collection) = value.get("collection").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut with_tracks = Vec::new();
+    let mut without_tracks = Vec::new();
+    for item in collection {
+        let user = item.get("user").unwrap_or(item);
+        let Some(res) = artist(user) else {
+            continue;
+        };
+        let tracks = user.get("track_count").and_then(Value::as_u64).unwrap_or(0);
+        if tracks > 0 {
+            with_tracks.push(res);
+        } else {
+            without_tracks.push(res);
+        }
+    }
+    with_tracks.extend(without_tracks);
+    with_tracks
 }
 
 /// Результаты поиска. Форматы разных эндпоинтов различаются:
@@ -128,14 +241,163 @@ pub(crate) fn playlists(value: &Value) -> Vec<Playlist> {
 /// Треки плейлиста. С `linked_partitioning=1` сервис отдаёт их целиком
 /// массивом `tracks: [ {track…}, … ]` — без пагинации и `next_href`
 /// (замерено 21.09.2026: плейлист на 33 трека приехал одним ответом).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn playlist_tracks(value: &Value) -> (Vec<Track>, Option<String>) {
-    let tracks = value
-        .get("tracks")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(track).collect())
-        .unwrap_or_default();
+    let (tracks, _) = playlist_tracks_with_stubs(value);
     (tracks, None)
+}
+
+/// Разбор `playlists/{id}` с выделением stub-записей (`{"id": 123}` без `title`/`user`),
+/// которые можно догрузить через `GET tracks?ids=…`.
+#[must_use]
+pub(crate) fn playlist_tracks_with_stubs(value: &Value) -> (Vec<Track>, Vec<String>) {
+    let mut tracks = Vec::new();
+    let mut stub_ids = Vec::new();
+    let Some(items) = value.get("tracks").and_then(Value::as_array) else {
+        return (tracks, stub_ids);
+    };
+    for item in items {
+        if let Some(parsed) = track(item) {
+            tracks.push(parsed);
+        } else if item.get("title").is_none() {
+            if let Some(id) = item.get("id").and_then(Value::as_u64) {
+                stub_ids.push(id.to_string());
+            }
+        }
+    }
+    (tracks, stub_ids)
+}
+
+/// Разбор ответа `GET tracks?ids=…` (массив объектов треков).
+#[must_use]
+pub(crate) fn tracks_array(value: &Value) -> Vec<Track> {
+    value
+        .as_array()
+        .map(|items| items.iter().filter_map(track).collect())
+        .unwrap_or_default()
+}
+
+/// Профиль артиста SoundCloud, собранный из `users/{id}` и параллельных
+/// коллекций `toptracks`, `tracks`, `albums`, `playlists_without_albums`,
+/// `relatedartists`.
+#[must_use]
+pub(crate) fn artist_profile(
+    user: &Value,
+    top_tracks_val: Option<&Value>,
+    tracks_val: Option<&Value>,
+    albums_val: Option<&Value>,
+    playlists_val: Option<&Value>,
+    related_val: Option<&Value>,
+) -> Option<ArtistProfile> {
+    let id = user.get("id")?.as_u64()?.to_string();
+    let name = user.get("username")?.as_str()?.to_owned();
+    let avatar_url = user
+        .get("avatar_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(hi_res_art);
+    let banner_url = user
+        .pointer("/visuals/visuals/0/visual_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let subtitle = artist_subtitle(user);
+    let description = user
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let page_url = user
+        .get("permalink_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut top_tracks = Vec::new();
+    let mut seen_tracks = std::collections::HashSet::new();
+    if let Some(val) = top_tracks_val {
+        let (list, _) = collection_page(val);
+        for t in list {
+            if seen_tracks.insert(t.id.clone()) {
+                top_tracks.push(t);
+            }
+        }
+    }
+    let mut tracks_next = None;
+    if let Some(val) = tracks_val {
+        let (list, next) = collection_page(val);
+        tracks_next = next;
+        for t in list {
+            if seen_tracks.insert(t.id.clone()) {
+                top_tracks.push(t);
+            }
+        }
+    }
+
+    let mut releases = Vec::new();
+    let mut seen_releases = std::collections::HashSet::new();
+    for (source, kind) in [
+        (albums_val, ReleaseKind::Album),
+        (playlists_val, ReleaseKind::Playlist),
+    ] {
+        let Some(items) = source.and_then(|v| v.get("collection")).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            let raw = item.get("playlist").unwrap_or(item);
+            let Some(pl) = playlist(raw) else {
+                continue;
+            };
+            if !seen_releases.insert(pl.id.clone()) {
+                continue;
+            }
+            let effective_kind = if raw.get("is_album").and_then(Value::as_bool) == Some(true) {
+                ReleaseKind::Album
+            } else {
+                kind
+            };
+            releases.push(ArtistRelease {
+                id: pl.id,
+                title: pl.title,
+                kind: effective_kind,
+                year: extract_year_from_iso(raw),
+                subtitle: pl.subtitle,
+                art_url: pl.art_url,
+                track_count: pl.track_count,
+            });
+        }
+    }
+
+    let related_artists = related_val
+        .and_then(|v| v.get("collection"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| artist_summary(item.get("user").unwrap_or(item)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let radio_seed = top_tracks.first().map(|t| t.id.clone());
+
+    Some(ArtistProfile {
+        id: ArtistId::new(PROVIDER, id),
+        name,
+        avatar_url,
+        banner_url,
+        subtitle,
+        description,
+        page_url,
+        top_tracks,
+        releases,
+        related_artists,
+        all_tracks_playlist: None,
+        tracks_next,
+        radio_seed,
+    })
 }
 
 /// Страница общей коллекции треков: `{"collection":[…],"next_href":…}` —
@@ -258,6 +520,9 @@ mod tests {
         assert_eq!(t.id, TrackId::new(PROVIDER, "42"));
         assert_eq!(t.title, "Song");
         assert_eq!(t.artists, vec!["Artist"]);
+        assert_eq!(t.artist_id.as_deref(), Some("7"));
+        assert_eq!(t.artist_refs.len(), 1);
+        assert_eq!(t.artist_refs[0].id.as_deref(), Some("7"));
         assert_eq!(t.duration, Some(Duration::from_millis(215_000)));
         assert_eq!(t.art_url.as_deref(), Some("https://i1.sndcdn.com/artwork.jpg"));
         assert_eq!(
@@ -357,5 +622,68 @@ mod tests {
     fn suggestions_read_query_field() {
         let value = json!({"collection": [{"query": "lofi"}, {"query": "lofi beats"}]});
         assert_eq!(suggestions_of(&value), vec!["lofi", "lofi beats"]);
+    }
+
+    #[test]
+    fn artist_search_ranks_active_artists_before_zero_track_users() {
+        let value = json!({
+            "collection": [
+                {"id": 1, "username": "daryana", "track_count": 0, "followers_count": 2, "avatar_url": "https://a1.sndcdn.com/images/default_avatar_large.png"},
+                {"id": 2, "username": "daryana", "track_count": 8, "followers_count": 1647, "avatar_url": "https://i1.sndcdn.com/avatars-abc-large.jpg"}
+            ]
+        });
+        let ranked = search_artists_ranked(&value);
+        assert_eq!(ranked.len(), 2);
+        match &ranked[0] {
+            SearchResult::Artist { id, art_url, subtitle, .. } => {
+                assert_eq!(id, "2");
+                assert_eq!(art_url.as_deref(), Some("https://i1.sndcdn.com/avatars-abc-t500x500.jpg"));
+                assert_eq!(subtitle.as_deref(), Some("1.6K followers · 8 tracks"));
+            }
+            other => panic!("expected artist, got {other:?}"),
+        }
+        match &ranked[1] {
+            SearchResult::Artist { id, art_url, .. } => {
+                assert_eq!(id, "1");
+                assert_eq!(art_url.as_deref(), Some("https://a1.sndcdn.com/images/default_avatar_large.png"));
+            }
+            other => panic!("expected artist, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sc_artist_profile_merges_tracks_releases_and_related() {
+        let user = json!({
+            "id": 1464335983_u64,
+            "username": "daryana",
+            "followers_count": 1647,
+            "track_count": 8,
+            "description": "bio",
+            "permalink_url": "https://soundcloud.com/daryana36710",
+            "avatar_url": "https://i1.sndcdn.com/avatars-x-large.jpg",
+            "visuals": { "visuals": [{ "visual_url": "https://i1.sndcdn.com/banner.jpg" }] }
+        });
+        let top = json!({ "collection": [sample_track(10)] });
+        let tracks = json!({
+            "collection": [sample_track(10), sample_track(11)],
+            "next_href": "https://api-v2.soundcloud.com/users/1464335983/tracks?offset=2"
+        });
+        let albums = json!({ "collection": [{
+            "id": 99, "title": "EP", "is_album": true, "track_count": 4,
+            "release_date": "2025-01-01T00:00:00Z", "user": {"username": "daryana"}
+        }] });
+        let related = json!({ "collection": [{"id": 55, "username": "Weeka", "track_count": 9, "followers_count": 500}] });
+
+        let profile = artist_profile(&user, Some(&top), Some(&tracks), Some(&albums), None, Some(&related))
+            .expect("profile");
+        assert_eq!(profile.id, ArtistId::new(PROVIDER, "1464335983"));
+        assert_eq!(profile.banner_url.as_deref(), Some("https://i1.sndcdn.com/banner.jpg"));
+        assert_eq!(profile.top_tracks.len(), 2);
+        assert_eq!(profile.tracks_next.as_deref(), Some("https://api-v2.soundcloud.com/users/1464335983/tracks?offset=2"));
+        assert_eq!(profile.releases.len(), 1);
+        assert_eq!(profile.releases[0].kind, ReleaseKind::Album);
+        assert_eq!(profile.releases[0].year.as_deref(), Some("2025"));
+        assert_eq!(profile.related_artists.len(), 1);
+        assert_eq!(profile.related_artists[0].name, "Weeka");
     }
 }

@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use tmus_core::model::{EqState, LoopMode, PlaylistId, ProviderId, Rating, SearchKind, TrackId, EQ_GAIN_LIMIT_DB};
+use tmus_core::model::{
+    ArtistId, EqState, LoopMode, PlaylistId, ProviderId, Rating, SearchKind, TrackId,
+    EQ_GAIN_LIMIT_DB,
+};
 use tmus_core::protocol::{Cmd, Payload};
 use tmus_core::Paths;
 
@@ -146,10 +149,36 @@ enum CliCmd {
     /// Поиск; `--kind` выбирает, что искать.
     Search {
         query: String,
-        /// `all` — треки, артисты и плейлисты тремя запросами одним
-        /// списком; без флага ищем треки, как раньше.
+        /// `all` — треки, артисты и плейлисты параллельно за один запрос;
+        /// без флага ищем треки, как раньше.
         #[arg(long, value_enum, default_value_t = SearchKindArg::Tracks)]
         kind: SearchKindArg,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Профиль артиста: шапка, популярные треки, релизы и похожие.
+    Artist {
+        artist_id: String,
+        /// Перечитать профиль из сети, минуя TTL-кэш.
+        #[arg(long)]
+        refresh: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Следующая страница треков артиста (догрузка по курсору демона).
+    ArtistTracksMore {
+        artist_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Найти артиста по треку (`--track prov:id`) или по имени (`--name` + `--provider`).
+    ArtistResolve {
+        #[arg(long)]
+        track: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
         #[arg(long)]
         provider: Option<String>,
         #[arg(long)]
@@ -237,9 +266,10 @@ const KEEPALIVE_LINE: &str = r#"{"event":"keepalive"}"#;
 /// демон, а не превращается в пустой результат.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum SearchKindArg {
-    /// Треки, артисты и плейлисты: три запроса, один список.
+    /// Треки, артисты и плейлисты параллельно за один запрос.
     All,
     Tracks,
+    Albums,
     Artists,
     Playlists,
 }
@@ -251,6 +281,7 @@ impl SearchKindArg {
         match self {
             Self::All => &[SearchKind::Tracks, SearchKind::Artists, SearchKind::Playlists],
             Self::Tracks => &[SearchKind::Tracks],
+            Self::Albums => &[SearchKind::Albums],
             Self::Artists => &[SearchKind::Artists],
             Self::Playlists => &[SearchKind::Playlists],
         }
@@ -393,6 +424,26 @@ async fn main() -> Result<()> {
         CliCmd::Search { query, kind, provider, json } => {
             let provider = resolve_provider(&mut client, provider.as_deref()).await?;
             return run_search(&mut client, &query, kind, provider, json).await;
+        }
+        CliCmd::Artist { artist_id, refresh, json } => {
+            let cmd = Cmd::Artist { artist: parse_artist_id(&artist_id)?, refresh };
+            return print_payload(client.call(cmd).await?, json);
+        }
+        CliCmd::ArtistTracksMore { artist_id, json } => {
+            let cmd = Cmd::ArtistTracksMore { artist: parse_artist_id(&artist_id)? };
+            return print_payload(client.call(cmd).await?, json);
+        }
+        CliCmd::ArtistResolve { track, name, provider, json } => {
+            if track.is_none() && name.is_none() {
+                bail!("укажите --track <provider>:<id> или --name <имя>");
+            }
+            let track = track.as_deref().map(parse_track_id).transpose()?;
+            let provider = match provider.as_deref() {
+                Some(flag) => parse_provider_flag(flag),
+                None => None,
+            };
+            let cmd = Cmd::ArtistResolve { track, name, provider };
+            return print_payload(client.call(cmd).await?, json);
         }
         CliCmd::PlayContext { tracks, start } => {
             let ids = tracks
@@ -588,11 +639,12 @@ fn parse_band(s: &str) -> Result<(usize, f64)> {
 }
 
 fn print_payload(payload: Payload, json: bool) -> Result<()> {
-    if json {
-        println!("{}", serde_json::to_string(&payload)?);
-        return Ok(());
-    }
-    println!("{}", format_payload(&payload));
+    let text = if json {
+        serde_json::to_string(&payload)?
+    } else {
+        format_payload(&payload)
+    };
+    let _ = write_stdout_line(&text)?;
     Ok(())
 }
 
@@ -689,6 +741,35 @@ fn format_payload(payload: &Payload) -> String {
         // Содержательный вид нужен только CLI `pl new`, который
         // разворачивает payload сам; здесь — просто id.
         Payload::PlaylistCreated { playlist } => playlist.to_string(),
+        Payload::Artist(profile) => {
+            let mut lines = vec![match &profile.subtitle {
+                Some(sub) => format!("{} ({}) — {}", profile.name, profile.id, sub),
+                None => format!("{} ({})", profile.name, profile.id),
+            }];
+            if !profile.top_tracks.is_empty() {
+                lines.push(format!("Треки ({}):", profile.top_tracks.len()));
+                for t in &profile.top_tracks {
+                    lines.push(format!("  {}: {} — {}", t.id, t.artist_line(), t.title));
+                }
+            }
+            if !profile.releases.is_empty() {
+                lines.push(format!("Релизы ({}):", profile.releases.len()));
+                for r in &profile.releases {
+                    lines.push(format!("  {}: {} [{:?}]", r.id, r.title, r.kind));
+                }
+            }
+            if !profile.related_artists.is_empty() {
+                lines.push(format!("Похожие ({}):", profile.related_artists.len()));
+                for a in &profile.related_artists {
+                    lines.push(format!("  {}: {}", a.id, a.name));
+                }
+            }
+            lines.join("\n")
+        }
+        Payload::ArtistResolved(resolved) => match &resolved.artist.subtitle {
+            Some(sub) => format!("{}: {} ({})", resolved.artist.id, resolved.artist.name, sub),
+            None => format!("{}: {}", resolved.artist.id, resolved.artist.name),
+        },
     }
 }
 
@@ -700,9 +781,10 @@ fn format_search_result(r: &tmus_core::model::SearchResult) -> String {
             format!("{}: {} — {}", t.id, t.artist_line(), t.title)
         }
         tmus_core::model::SearchResult::Playlist(p) => format!("{}: {}", p.id, p.title),
-        tmus_core::model::SearchResult::Artist { provider, id, name } => {
-            format!("{provider}:{id}: {name}")
-        }
+        tmus_core::model::SearchResult::Artist { provider, id, name, subtitle, .. } => match subtitle {
+            Some(sub) => format!("{provider}:{id}: {name} ({sub})"),
+            None => format!("{provider}:{id}: {name}"),
+        },
     }
 }
 
@@ -747,6 +829,11 @@ pub fn parse_track_id(s: &str) -> Result<TrackId> {
 pub fn parse_playlist_id(s: &str) -> Result<PlaylistId> {
     let (provider, id) = split_provider(s)?;
     Ok(PlaylistId::new(provider, id))
+}
+
+pub fn parse_artist_id(s: &str) -> Result<ArtistId> {
+    let (provider, id) = split_provider(s)?;
+    Ok(ArtistId::new(provider, id))
 }
 
 fn split_provider(s: &str) -> Result<(ProviderId, String)> {
@@ -839,28 +926,20 @@ async fn run_search(
     json: bool,
 ) -> Result<()> {
     let kinds = kind.kinds();
-    if let [only] = kinds {
-        let payload = client
+    let payload = if let [only] = kinds {
+        client
             .call(Cmd::Search { query: query.to_owned(), kind: *only, provider })
-            .await?;
-        return print_payload(payload, json);
-    }
-
-    let mut results = Vec::new();
-    for search_kind in kinds {
-        let cmd = Cmd::Search {
-            query: query.to_owned(),
-            kind: *search_kind,
-            provider: provider.clone(),
-        };
-        match client.call(cmd).await? {
-            Payload::Results(mut part) => results.append(&mut part),
-            // Молча ронять часть выдачи нельзя: список выглядел бы
-            // полным, не будучи им.
-            other => bail!("поиск {search_kind:?} вернул не результаты: {other:?}"),
-        }
-    }
-    print_payload(Payload::Results(results), json)
+            .await?
+    } else {
+        client
+            .call(Cmd::SearchMulti {
+                query: query.to_owned(),
+                kinds: kinds.to_vec(),
+                provider,
+            })
+            .await?
+    };
+    print_payload(payload, json)
 }
 
 fn parse_loop(s: &str) -> Result<LoopMode> {
@@ -1151,14 +1230,60 @@ mod tests {
 
         assert!(matches!(kind(&["tmus", "search", "test"]), SearchKindArg::Tracks));
         assert!(matches!(kind(&["tmus", "search", "test", "--kind", "tracks"]), SearchKindArg::Tracks));
+        assert!(matches!(kind(&["tmus", "search", "test", "--kind", "albums"]), SearchKindArg::Albums));
         assert!(matches!(kind(&["tmus", "search", "test", "--kind", "artists"]), SearchKindArg::Artists));
         assert!(matches!(kind(&["tmus", "search", "test", "--kind", "playlists"]), SearchKindArg::Playlists));
         // `all` — те же три вида, спрошенные именно в этом порядке.
         assert!(matches!(kind(&["tmus", "search", "test", "--kind", "all"]), SearchKindArg::All));
         let all: &[SearchKind] = &[SearchKind::Tracks, SearchKind::Artists, SearchKind::Playlists];
         assert_eq!(SearchKindArg::All.kinds(), all);
-        // `albums` есть в модели, но не в контракте команды.
-        assert!(Cli::try_parse_from(["tmus", "search", "test", "--kind", "albums"]).is_err());
+    }
+
+    #[test]
+    fn artist_subcommands_parse_ids_and_flags() {
+        match Cli::try_parse_from(["tmus", "artist", "ytmusic:UCT5FQ", "--refresh", "--json"])
+            .expect("artist")
+            .cmd
+        {
+            Some(CliCmd::Artist { artist_id, refresh, json }) => {
+                assert_eq!(parse_artist_id(&artist_id).expect("id").id, "UCT5FQ");
+                assert!(refresh);
+                assert!(json);
+            }
+            _ => panic!("expected artist"),
+        }
+        match Cli::try_parse_from(["tmus", "artist-tracks-more", "soundcloud:1464335983", "--json"])
+            .expect("artist-tracks-more")
+            .cmd
+        {
+            Some(CliCmd::ArtistTracksMore { artist_id, json }) => {
+                assert_eq!(parse_artist_id(&artist_id).expect("id").id, "1464335983");
+                assert!(json);
+            }
+            _ => panic!("expected artist-tracks-more"),
+        }
+        match Cli::try_parse_from([
+            "tmus",
+            "artist-resolve",
+            "--track",
+            "ytmusic:abc",
+            "--name",
+            "daryana",
+            "--provider",
+            "ytmusic",
+            "--json",
+        ])
+        .expect("artist-resolve")
+        .cmd
+        {
+            Some(CliCmd::ArtistResolve { track, name, provider, json }) => {
+                assert_eq!(track.as_deref(), Some("ytmusic:abc"));
+                assert_eq!(name.as_deref(), Some("daryana"));
+                assert_eq!(provider.as_deref(), Some("ytmusic"));
+                assert!(json);
+            }
+            _ => panic!("expected artist-resolve"),
+        }
     }
 
     #[test]

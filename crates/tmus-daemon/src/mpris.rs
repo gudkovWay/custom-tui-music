@@ -633,6 +633,9 @@ mod tests {
             duration: None,
             art_url: None,
             page_url: None,
+            artist_id: None,
+            artist_refs: Vec::new(),
+            album_id: None,
         }
     }
 

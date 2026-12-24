@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{CoreError, Result};
-use crate::model::{Playlist, PlaylistId, ProviderId, Rating, Track, TrackId};
+use crate::model::{ArtistRef, Playlist, PlaylistId, ProviderId, Rating, Track, TrackId};
 use crate::paths::Paths;
 use crate::protocol::CacheStats;
 
@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS tracks (
     art_url     TEXT,
     page_url    TEXT,
     updated_at  INTEGER NOT NULL,
+    artist_id   TEXT,
+    artist_refs TEXT,
+    album_id    TEXT,
     PRIMARY KEY (provider, id)
 );
 
@@ -134,17 +137,24 @@ CREATE INDEX IF NOT EXISTS local_playlist_track_lookup
 const MIGRATIONS: &[&str] = &[
     "ALTER TABLE playlist_sync ADD COLUMN continuation TEXT",
     "ALTER TABLE playlist_sync ADD COLUMN fetched INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE tracks ADD COLUMN artist_id TEXT",
+    "ALTER TABLE tracks ADD COLUMN artist_refs TEXT",
+    "ALTER TABLE tracks ADD COLUMN album_id TEXT",
 ];
 
 /// Колонки трека в том порядке, в котором их читает [`track_from_row`].
 /// Одна константа на все запросы: разъехавшийся порядок колонок — это
 /// перепутанные артист с альбомом, а не ошибка компиляции.
 const TRACK_COLUMNS: &str =
-    "t.provider, t.id, t.title, t.artists, t.album, t.duration_ms, t.art_url, t.page_url";
+    "t.provider, t.id, t.title, t.artists, t.album, t.duration_ms, t.art_url, t.page_url, \
+     t.artist_id, t.artist_refs, t.album_id";
 
 const TRACK_UPSERT: &str = "
-INSERT INTO tracks (provider, id, title, artists, album, duration_ms, art_url, page_url, updated_at)
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+INSERT INTO tracks (
+    provider, id, title, artists, album, duration_ms, art_url, page_url,
+    updated_at, artist_id, artist_refs, album_id
+)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
 ON CONFLICT (provider, id) DO UPDATE SET
     title       = excluded.title,
     artists     = excluded.artists,
@@ -152,7 +162,10 @@ ON CONFLICT (provider, id) DO UPDATE SET
     duration_ms = excluded.duration_ms,
     art_url     = excluded.art_url,
     page_url    = excluded.page_url,
-    updated_at  = excluded.updated_at";
+    updated_at  = excluded.updated_at,
+    artist_id   = COALESCE(excluded.artist_id, tracks.artist_id),
+    artist_refs = COALESCE(excluded.artist_refs, tracks.artist_refs),
+    album_id    = COALESCE(excluded.album_id, tracks.album_id)";
 
 const PLAYLIST_COLUMNS: &str =
     "p.provider, p.id, p.title, p.subtitle, p.art_url, p.track_count";
@@ -431,7 +444,7 @@ impl Cache {
              WHERE r.kind = 'liked' ORDER BY r.updated_at DESC"
         );
         let mut stmt = self.conn.prepare(&sql).map_err(|e| self.db_error(e))?;
-        let rows = stmt.query_map([], |row| Ok((track_from_row(row)?, row.get(8)?)))
+        let rows = stmt.query_map([], |row| Ok((track_from_row(row)?, row.get(11)?)))
             .map_err(|e| self.db_error(e))?;
         collect(rows, |e| self.db_error(e))
     }
@@ -1091,6 +1104,13 @@ impl Cache {
             // библиотеке из-за этого нельзя.
             CoreError::Io(io::Error::new(io::ErrorKind::InvalidData, e))
         })?;
+        let artist_refs = if track.artist_refs.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&track.artist_refs).map_err(|e| {
+                CoreError::Io(io::Error::new(io::ErrorKind::InvalidData, e))
+            })?)
+        };
         stmt.execute(params![
             track.id.provider.as_str(),
             track.id.id.as_str(),
@@ -1101,6 +1121,9 @@ impl Cache {
             track.art_url.as_deref(),
             track.page_url.as_deref(),
             updated_at,
+            track.artist_id.as_deref(),
+            artist_refs.as_deref(),
+            track.album_id.as_deref(),
         ])
         .map_err(|e| self.db_error(e))?;
         Ok(())
@@ -1197,6 +1220,12 @@ fn track_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
     })?;
 
+    let artist_refs_json: Option<String> = row.get(9)?;
+    let artist_refs: Vec<ArtistRef> = match artist_refs_json {
+        Some(raw) if !raw.is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+
     Ok(Track {
         id: TrackId::new(provider_from_db(&provider)?, id),
         title: row.get(2)?,
@@ -1205,6 +1234,9 @@ fn track_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         duration: row.get::<_, Option<i64>>(5)?.and_then(duration_from_ms),
         art_url: row.get(6)?,
         page_url: row.get(7)?,
+        artist_id: row.get(8)?,
+        artist_refs,
+        album_id: row.get(10)?,
     })
 }
 
@@ -1316,6 +1348,9 @@ mod tests {
             duration: None,
             art_url: None,
             page_url: None,
+            artist_id: None,
+            artist_refs: Vec::new(),
+            album_id: None,
         }
     }
 
@@ -1352,10 +1387,45 @@ mod tests {
             duration: Some(Duration::from_millis(225_123)),
             art_url: Some("https://art/1".to_owned()),
             page_url: Some("https://page/1".to_owned()),
+            artist_id: Some("UC1".to_owned()),
+            artist_refs: vec![
+                ArtistRef { name: "Первый".to_owned(), id: Some("UC1".to_owned()) },
+                ArtistRef { name: "Второй".to_owned(), id: Some("UC2".to_owned()) },
+            ],
+            album_id: Some("MPREb_1".to_owned()),
         };
 
         cache.put_tracks(std::slice::from_ref(&stored)).expect("put");
         assert_eq!(cache.track(&stored.id).expect("get"), Some(stored));
+    }
+
+    #[test]
+    fn migrates_legacy_tracks_table_without_artist_columns() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(dir.path());
+        std::fs::create_dir_all(paths.database().parent().expect("parent")).expect("mkdir");
+        {
+            let conn = Connection::open(paths.database()).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE tracks (
+                    provider TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL,
+                    artists TEXT NOT NULL, album TEXT, duration_ms INTEGER,
+                    art_url TEXT, page_url TEXT, updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (provider, id)
+                );
+                INSERT INTO tracks VALUES ('ytmusic','old1','Old Song','[\"daryana\"]',NULL,1000,NULL,NULL,10);",
+            )
+            .expect("seed legacy db");
+        }
+        let cache = Cache::open(&paths, u64::MAX).expect("migrate legacy db");
+        let old = cache
+            .track(&TrackId::new(ProviderId::YTMUSIC, "old1"))
+            .expect("read")
+            .expect("present");
+        assert_eq!(old.title, "Old Song");
+        assert_eq!(old.artist_id, None);
+        assert!(old.artist_refs.is_empty());
+        assert_eq!(old.album_id, None);
     }
 
     #[test]

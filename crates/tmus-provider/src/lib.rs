@@ -17,8 +17,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tmus_core::model::{
-    AuthStatus, CatalogCapabilities, HomePage, Playlist, PlaylistId, ProviderId, RadioPage, Rating,
-    SearchKind, SearchResult, StreamSource, Track, TrackId,
+    ArtistId, ArtistProfile, ArtistSummary, AuthStatus, CatalogCapabilities, HomePage, Playlist,
+    PlaylistId, ProviderId, RadioPage, Rating, SearchKind, SearchResult, StreamSource, Track,
+    TrackId,
 };
 
 pub mod ytdlp;
@@ -248,6 +249,33 @@ pub trait Catalog: Send + Sync {
             provider: self.provider(),
             what: "удаление из плейлиста",
         })
+    }
+
+    /// Профиль артиста: шапка, популярные треки, релизы, похожие.
+    async fn artist(&self, _artist: &ArtistId) -> Result<ArtistProfile> {
+        Err(ProviderError::Unsupported {
+            provider: self.provider(),
+            what: "страница артиста",
+        })
+    }
+
+    /// Следующая страница треков артиста по курсору из `ArtistProfile::tracks_next`.
+    async fn artist_tracks_page(
+        &self,
+        _artist: &ArtistId,
+        _cursor: Option<&str>,
+    ) -> Result<TrackPage> {
+        Err(ProviderError::Unsupported {
+            provider: self.provider(),
+            what: "треки артиста",
+        })
+    }
+
+    /// Узнать автора конкретного трека напрямую у провайдера (для старых
+    /// кэшированных треков без `artist_id`). Дефолт `Ok(None)` — демон
+    /// уходит в фолбэк поиска по имени артиста.
+    async fn track_artist(&self, _track: &TrackId) -> Result<Option<ArtistSummary>> {
+        Ok(None)
     }
 
     /// Удалить плейлист аккаунта целиком.

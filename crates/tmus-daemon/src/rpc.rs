@@ -301,6 +301,9 @@ mod tests {
             duration: Some(Duration::from_secs(90)),
             art_url: Some("https://example/art".into()),
             page_url: None,
+            artist_id: None,
+            artist_refs: Vec::new(),
+            album_id: None,
         }
     }
 

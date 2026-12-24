@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tmus_core::model::{
-    CatalogShelf, HomePage, PlaybackStatus, Playlist, PlaylistId, ProviderId, Rating, SearchKind,
-    SearchResult, Track, TrackId,
+    ArtistId, ArtistProfile, ArtistSummary, CatalogShelf, HomePage, PlaybackStatus, Playlist,
+    PlaylistId, ProviderId, Rating, SearchKind, SearchResult, Track, TrackId,
 };
 use tmus_core::protocol::{CatalogSource, Event, ProviderView};
 
@@ -33,6 +33,46 @@ const LIKED_NEXT_CURSOR: &str = "liked:next";
 /// Сколько домашняя лента считается свежей без похода в сеть (ротация
 /// рекомендаций терпит устаревание).
 const HOME_TTL_SECS: u64 = 600;
+
+/// Сколько профиль артиста считается свежим без похода в сеть.
+const ARTIST_TTL_SECS: u64 = 600;
+const ARTIST_CACHE_MAX: usize = 32;
+
+struct ArtistCacheEntry {
+    at: Instant,
+    profile: ArtistProfile,
+    raw_cursor: Option<String>,
+    seen_tracks: HashSet<TrackId>,
+}
+
+/// Кэш профилей артистов с 10-минутным TTL и курсорами догрузки треков.
+#[derive(Default)]
+pub(crate) struct ArtistCache {
+    entries: HashMap<ArtistId, ArtistCacheEntry>,
+    next_token: u64,
+}
+
+impl ArtistCache {
+    fn next_opaque(&mut self) -> String {
+        let id = format!("a{}", self.next_token);
+        self.next_token += 1;
+        id
+    }
+
+    fn evict_if_full(&mut self) {
+        if self.entries.len() < ARTIST_CACHE_MAX {
+            return;
+        }
+        if let Some(oldest) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| e.at)
+            .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+    }
+}
 
 /// Снимок домашней ленты с ключом провайдера: повторный `Cmd::Home` с тем
 /// же разрезом в пределах TTL отвечает из кэша, а не из сети.
@@ -256,6 +296,217 @@ impl App {
         }
         self.remember(&out)?;
         Ok(out)
+    }
+
+    /// Параллельный поиск по нескольким видам и всем целевым провайдерам за
+    /// один вызов. Порядок результата детерминирован: по порядку `kinds`,
+    /// внутри вида — по порядку `targets` (`ytmusic` первым).
+    pub(crate) async fn search_multi(
+        &self,
+        query: &str,
+        kinds: &[SearchKind],
+        provider: Option<&str>,
+    ) -> anyhow::Result<Vec<SearchResult>> {
+        let targets = self.targets(provider)?;
+        let jobs: Vec<_> = kinds
+            .iter()
+            .copied()
+            .flat_map(|kind| targets.iter().map(move |target| (kind, *target)))
+            .collect();
+        let results = futures_util::future::join_all(
+            jobs.into_iter().map(|(kind, target)| async move {
+                (target, target.catalog().search(query, kind).await)
+            }),
+        )
+        .await;
+        let mut out = Vec::new();
+        for (target, result) in results {
+            match result {
+                Ok(found) => out.extend(found),
+                Err(err) => {
+                    tracing::warn!(provider = %target.id(), %err, "мультипоиск не удался");
+                    self.report_auth_after_reauth(target, &err).await;
+                }
+            }
+        }
+        self.remember(&out)?;
+        Ok(out)
+    }
+
+    /// Профиль артиста с 10-минутным TTL-кэшем и записью `top_tracks` в SQLite.
+    pub(crate) async fn artist(
+        &self,
+        id: &ArtistId,
+        refresh: bool,
+    ) -> anyhow::Result<ArtistProfile> {
+        if !refresh {
+            let guard = self.artist_cache.lock().await;
+            if let Some(entry) = guard.entries.get(id) {
+                if entry.at.elapsed().as_secs() < ARTIST_TTL_SECS {
+                    return Ok(entry.profile.clone());
+                }
+            }
+        }
+        let provider = self
+            .registry
+            .get(id.provider)
+            .ok_or_else(|| anyhow::anyhow!("провайдер {} не подключён", id.provider))?;
+        let mut profile = match provider.catalog().artist(id).await {
+            Ok(profile) => profile,
+            Err(err) => {
+                tracing::warn!(artist = %id, %err, "профиль артиста не прочитался");
+                self.report_auth_after_reauth(provider, &err).await;
+                return Err(err.into());
+            }
+        };
+        if !profile.top_tracks.is_empty() {
+            self.with_cache(|c| c.put_tracks(&profile.top_tracks))?;
+        }
+        let raw_cursor = profile.tracks_next.take();
+        let seen_tracks: HashSet<TrackId> =
+            profile.top_tracks.iter().map(|t| t.id.clone()).collect();
+        let mut guard = self.artist_cache.lock().await;
+        if raw_cursor.is_some() {
+            profile.tracks_next = Some(guard.next_opaque());
+        }
+        guard.evict_if_full();
+        guard.entries.insert(
+            id.clone(),
+            ArtistCacheEntry {
+                at: Instant::now(),
+                profile: profile.clone(),
+                raw_cursor,
+                seen_tracks,
+            },
+        );
+        Ok(profile)
+    }
+
+    /// Следующая страница треков артиста по сохранённому курсору.
+    pub(crate) async fn artist_tracks_more(
+        &self,
+        id: &ArtistId,
+    ) -> anyhow::Result<(Vec<Track>, Option<String>)> {
+        let raw_cursor = {
+            let guard = self.artist_cache.lock().await;
+            let Some(entry) = guard.entries.get(id) else {
+                return Ok((Vec::new(), None));
+            };
+            let Some(cursor) = entry.raw_cursor.clone() else {
+                return Ok((Vec::new(), None));
+            };
+            cursor
+        };
+        let provider = self
+            .registry
+            .get(id.provider)
+            .ok_or_else(|| anyhow::anyhow!("провайдер {} не подключён", id.provider))?;
+        let page = match provider.catalog().artist_tracks_page(id, Some(&raw_cursor)).await {
+            Ok(page) => page,
+            Err(err) => {
+                tracing::warn!(artist = %id, %err, "догрузка треков артиста не удалась");
+                self.report_auth_after_reauth(provider, &err).await;
+                return Err(err.into());
+            }
+        };
+        let mut guard = self.artist_cache.lock().await;
+        let next_opaque = page.next.as_ref().map(|_| guard.next_opaque());
+        let Some(entry) = guard.entries.get_mut(id) else {
+            return Ok((Vec::new(), None));
+        };
+        let mut accepted = Vec::new();
+        for track in page.tracks {
+            if entry.seen_tracks.insert(track.id.clone()) {
+                accepted.push(track);
+            }
+        }
+        if !accepted.is_empty() {
+            self.with_cache(|c| c.put_tracks(&accepted))?;
+            entry.profile.top_tracks.extend(accepted.iter().cloned());
+        }
+        entry.raw_cursor = page.next;
+        entry.profile.tracks_next = next_opaque.clone();
+        Ok((accepted, next_opaque))
+    }
+
+    /// Разрешить `ArtistSummary` по `TrackId` (кэш -> прямой запрос провайдера ->
+    /// поиск по имени артиста) или по явному имени + провайдеру.
+    pub(crate) async fn artist_resolve(
+        &self,
+        track: Option<&TrackId>,
+        name: Option<&str>,
+        provider_hint: Option<&str>,
+    ) -> anyhow::Result<ArtistSummary> {
+        let mut fallback_name = name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let mut effective_provider = provider_hint.map(str::to_owned);
+
+        if let Some(tid) = track {
+            effective_provider = Some(tid.provider.as_str().to_owned());
+            if let Some(cached) = self.with_cache(|c| c.track(tid))? {
+                if let Some(aid) = cached.primary_artist_id() {
+                    let display_name = cached
+                        .artist_refs
+                        .iter()
+                        .find(|r| r.id.as_deref() == Some(aid))
+                        .map(|r| r.name.clone())
+                        .or_else(|| cached.artists.first().cloned())
+                        .or_else(|| fallback_name.clone())
+                        .unwrap_or_else(|| aid.to_owned());
+                    return Ok(ArtistSummary {
+                        id: ArtistId::new(tid.provider, aid),
+                        name: display_name,
+                        art_url: None,
+                        subtitle: None,
+                    });
+                }
+                if fallback_name.is_none() {
+                    fallback_name = cached.artists.first().cloned();
+                }
+            }
+            if let Some(provider) = self.registry.get(tid.provider) {
+                match provider.catalog().track_artist(tid).await {
+                    Ok(Some(summary)) => return Ok(summary),
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::debug!(track = %tid, %err, "track_artist не дал результата, фолбэк на поиск");
+                    }
+                }
+            }
+        }
+
+        let Some(query) = fallback_name else {
+            anyhow::bail!("не удалось определить имя или id артиста");
+        };
+        let found = self
+            .search(&query, SearchKind::Artists, effective_provider.as_deref())
+            .await?;
+        let query_lower = query.to_lowercase();
+        let candidates: Vec<ArtistSummary> = found
+            .into_iter()
+            .filter_map(|item| match item {
+                SearchResult::Artist { provider, id, name, art_url, subtitle } => {
+                    Some(ArtistSummary {
+                        id: ArtistId::new(provider, id),
+                        name,
+                        art_url,
+                        subtitle,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+
+        candidates
+            .iter()
+            .find(|a| a.name.to_lowercase() == query_lower)
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|a| a.name.to_lowercase().starts_with(&query_lower))
+            })
+            .or_else(|| candidates.first())
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("артист {query:?} не найден"))
     }
 
     pub(crate) async fn library(&self, provider: Option<&str>) -> anyhow::Result<Vec<Playlist>> {

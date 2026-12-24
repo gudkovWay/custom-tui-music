@@ -127,6 +127,35 @@ impl fmt::Display for PlaylistId {
     }
 }
 
+/// Артист, адресуемый в пределах провайдера (`ytmusic:UC...`, `soundcloud:1464335983`).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub struct ArtistId {
+    pub provider: ProviderId,
+    pub id: String,
+}
+
+impl ArtistId {
+    pub fn new(provider: ProviderId, id: impl Into<String>) -> Self {
+        Self { provider, id: id.into() }
+    }
+}
+
+impl fmt::Display for ArtistId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.provider, self.id)
+    }
+}
+
+/// Ссылка на исполнителя внутри метаданных трека (имя + опциональный
+/// провайдерский id для прямого перехода в профиль артиста).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtistRef {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
 /// Единица воспроизведения. Достаточна и для MPRIS, и для Discord RPC,
 /// и для отрисовки в TUI — эти потребители не знают о провайдерах.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +179,15 @@ pub struct Track {
     /// Страница трека у провайдера — уходит в `xesam:url`.
     #[serde(default)]
     pub page_url: Option<String>,
+    /// Провайдерский идентификатор основного артиста (быстрый путь для UI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_id: Option<String>,
+    /// Все указанные исполнители с их провайдерскими id (фиты/коллабы).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artist_refs: Vec<ArtistRef>,
+    /// Провайдерский идентификатор альбома (`MPREb_...` / SC id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<String>,
 }
 
 impl Track {
@@ -157,6 +195,20 @@ impl Track {
     #[must_use]
     pub fn artist_line(&self) -> String {
         self.artists.join(", ")
+    }
+
+    /// Провайдерский идентификатор основного артиста (из `artist_id` или
+    /// первого `artist_refs` с заполненным `id`).
+    #[must_use]
+    pub fn primary_artist_id(&self) -> Option<&str> {
+        self.artist_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                self.artist_refs
+                    .iter()
+                    .find_map(|r| r.id.as_deref().filter(|id| !id.is_empty()))
+            })
     }
 }
 
@@ -398,7 +450,88 @@ impl Rating {
 pub enum SearchResult {
     Track(Track),
     Playlist(Playlist),
-    Artist { provider: ProviderId, id: String, name: String },
+    Artist {
+        provider: ProviderId,
+        id: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        art_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subtitle: Option<String>,
+    },
+}
+
+/// Краткая карточка артиста (для похожих артистов и ответа `artist-resolve`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtistSummary {
+    pub id: ArtistId,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub art_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+}
+
+/// Тип релиза в дискографии артиста.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseKind {
+    Album,
+    Single,
+    Ep,
+    Playlist,
+}
+
+/// Релиз (альбом, сингл, EP или плейлист) на странице артиста.
+/// `id` напрямую передаётся в `library-tracks` / `play-playlist`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtistRelease {
+    pub id: PlaylistId,
+    pub title: String,
+    pub kind: ReleaseKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub art_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_count: Option<u32>,
+}
+
+/// Полный профиль артиста: шапка, популярные треки, дискография и похожие.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtistProfile {
+    pub id: ArtistId,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+    #[serde(default)]
+    pub top_tracks: Vec<Track>,
+    #[serde(default)]
+    pub releases: Vec<ArtistRelease>,
+    #[serde(default)]
+    pub related_artists: Vec<ArtistSummary>,
+    /// Плейлист со всеми треками артиста (например, `OLAK5uy_...` у YTM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_tracks_playlist: Option<PlaylistId>,
+    /// Непрозрачный курсор догрузки треков для `artist-tracks-more`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracks_next: Option<String>,
+    /// Сид-трек для запуска радио артиста.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radio_seed: Option<TrackId>,
 }
 
 /// Полка рекомендаций домашней ленты. Элементы переиспользуют
@@ -599,5 +732,37 @@ mod tests {
         let b = TrackId::new(ProviderId::SOUNDCLOUD, "abc");
         assert_ne!(a, b);
         assert_eq!(a.to_string(), "ytmusic:abc");
+    }
+
+    #[test]
+    fn track_legacy_json_without_artist_ids_deserializes() {
+        let legacy = r#"{"id":{"provider":"ytmusic","id":"v1"},"title":"Song","artists":["daryana"]}"#;
+        let parsed: Track = serde_json::from_str(legacy).expect("legacy track must parse");
+        assert_eq!(parsed.artist_id, None);
+        assert!(parsed.artist_refs.is_empty());
+        assert_eq!(parsed.album_id, None);
+        let reserialized = serde_json::to_string(&parsed).expect("serialize");
+        assert!(!reserialized.contains("artist_id"));
+        assert!(!reserialized.contains("artist_refs"));
+        assert!(!reserialized.contains("album_id"));
+    }
+
+    #[test]
+    fn track_primary_artist_id_prefers_direct_then_refs() {
+        let mut t = Track {
+            id: TrackId::new(ProviderId::YTMUSIC, "v1"),
+            title: "Song".into(),
+            artists: vec!["daryana".into()],
+            album: None,
+            duration: None,
+            art_url: None,
+            page_url: None,
+            artist_id: None,
+            artist_refs: vec![ArtistRef { name: "daryana".into(), id: Some("UC123".into()) }],
+            album_id: Some("MPREb_1".into()),
+        };
+        assert_eq!(t.primary_artist_id(), Some("UC123"));
+        t.artist_id = Some("UC999".into());
+        assert_eq!(t.primary_artist_id(), Some("UC999"));
     }
 }

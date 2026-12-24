@@ -26,10 +26,10 @@ use crate::auth::{ScAuth, MISSING_HINT};
 const API_BASE: &str = "https://api-v2.soundcloud.com/";
 const SESSION_URL: &str = "https://api-auth.soundcloud.com/connect/session";
 
-/// Живой client_id на 21.09.2026. Извлечение с сайта — ленивое: ходить
-/// в сеть за JS-ассетами на старте демона нельзя, поэтому стартуем с
-/// известного рабочего значения и переизвлекаем только после отказа.
-const FALLBACK_CLIENT_ID: &str = "Pb72ranhoyt6gw7hM7TkzUItXlMWSNSo";
+/// Живой client_id. Извлечение с сайта — ленивое: ходить в сеть за
+/// JS-ассетами на старте демона нельзя, поэтому стартуем с известного
+/// рабочего значения и переизвлекаем только после отказа.
+const FALLBACK_CLIENT_ID: &str = "wWpjnJprPZHR7iMxKjkXiVEcOEGPrC6t";
 
 /// Десктопный Chrome: на «пустой» User-Agent сервис отвечает иначе
 /// (та же причина, что в `tmus-ytmusic/src/innertube.rs`).
@@ -500,6 +500,114 @@ impl Api {
         self.request(reqwest::Method::DELETE, &path, &[], None, true)
             .await?;
         Ok(())
+    }
+
+    /// Метаданные одного трека (включая `user` — автора трека).
+    pub async fn track_meta(&self, id: &str) -> Result<Value, ProviderError> {
+        validate_sc_id(id)?;
+        let path = format!("tracks/{id}");
+        self.request(reqwest::Method::GET, &path, &[], None, false)
+            .await
+    }
+
+    /// Пакетная гидрация треков по списку числовых id (`GET tracks?ids=1,2,…`).
+    /// Используется для дозагрузки stub-записей в больших плейлистах SoundCloud.
+    pub async fn tracks_by_ids(&self, ids: &[String]) -> Result<Value, ProviderError> {
+        for id in ids {
+            validate_sc_id(id)?;
+        }
+        let joined = ids.join(",");
+        self.request(
+            reqwest::Method::GET,
+            "tracks",
+            &[("ids", joined.as_str())],
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Профиль пользователя/артиста (`GET users/{id}`).
+    pub async fn user(&self, id: &str) -> Result<Value, ProviderError> {
+        validate_sc_id(id)?;
+        let path = format!("users/{id}");
+        self.request(reqwest::Method::GET, &path, &[], None, false)
+            .await
+    }
+
+    /// Популярные треки артиста (`GET users/{id}/toptracks`).
+    pub async fn user_toptracks(&self, id: &str, limit: u32) -> Result<Value, ProviderError> {
+        validate_sc_id(id)?;
+        let path = format!("users/{id}/toptracks");
+        let limit_s = limit.to_string();
+        self.request(
+            reqwest::Method::GET,
+            &path,
+            &[("limit", &limit_s), ("linked_partitioning", "1")],
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Хронологические треки артиста с пагинацией (`GET users/{id}/tracks`).
+    pub async fn user_tracks(&self, id: &str, limit: u32) -> Result<Value, ProviderError> {
+        validate_sc_id(id)?;
+        let path = format!("users/{id}/tracks");
+        let limit_s = limit.to_string();
+        self.request(
+            reqwest::Method::GET,
+            &path,
+            &[("limit", &limit_s), ("linked_partitioning", "1")],
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Альбомы артиста (`GET users/{id}/albums`).
+    pub async fn user_albums(&self, id: &str, limit: u32) -> Result<Value, ProviderError> {
+        validate_sc_id(id)?;
+        let path = format!("users/{id}/albums");
+        let limit_s = limit.to_string();
+        self.request(
+            reqwest::Method::GET,
+            &path,
+            &[("limit", &limit_s), ("linked_partitioning", "1")],
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Плейлисты артиста без альбомов (`GET users/{id}/playlists_without_albums`).
+    pub async fn user_playlists(&self, id: &str, limit: u32) -> Result<Value, ProviderError> {
+        validate_sc_id(id)?;
+        let path = format!("users/{id}/playlists_without_albums");
+        let limit_s = limit.to_string();
+        self.request(
+            reqwest::Method::GET,
+            &path,
+            &[("limit", &limit_s), ("linked_partitioning", "1")],
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Похожие артисты (`GET users/{id}/relatedartists`).
+    pub async fn user_related_artists(&self, id: &str, limit: u32) -> Result<Value, ProviderError> {
+        validate_sc_id(id)?;
+        let path = format!("users/{id}/relatedartists");
+        let limit_s = limit.to_string();
+        self.request(
+            reqwest::Method::GET,
+            &path,
+            &[("limit", &limit_s), ("linked_partitioning", "1")],
+            None,
+            false,
+        )
+        .await
     }
 }
 
