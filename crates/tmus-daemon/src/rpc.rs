@@ -304,6 +304,8 @@ mod tests {
             artist_id: None,
             artist_refs: Vec::new(),
             album_id: None,
+            plays: None,
+            year: None,
         }
     }
 

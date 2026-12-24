@@ -15,8 +15,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    ArtistId, ArtistProfile, ArtistSummary, CatalogCapabilities, EqState, HomePage, LoopMode,
-    PlaybackStatus, PlaylistId, Rating, SearchKind, SearchResult, Track, TrackId,
+    ArtistFeedKind, ArtistId, ArtistProfile, ArtistSummary, CatalogCapabilities, EqState, HomePage,
+    LoopMode, LyricsResult, PlaybackStatus, PlaylistId, Rating, RecommendFeed, SearchKind,
+    SearchResult, Suggestions, Track, TrackId,
 };
 
 /// `id`, после которого соединение переходит в режим потока событий.
@@ -92,6 +93,10 @@ pub enum Cmd {
     // --- очередь ---
     Queue,
     QueueAppend { tracks: Vec<TrackId> },
+    QueueInsertNext { tracks: Vec<TrackId> },
+    QueueRemove { index: usize },
+    QueueMove { from: usize, to: usize },
+    QueueSave { title: String },
     QueueClear,
     /// Перейти к треку очереди по индексу.
     QueueGoto { index: usize },
@@ -108,6 +113,8 @@ pub enum Cmd {
     Search { query: String, kind: SearchKind, provider: Option<String> },
     /// Параллельный поиск по нескольким видам за один IPC-вызов.
     SearchMulti { query: String, kinds: Vec<SearchKind>, provider: Option<String> },
+    /// Автодополнение поиска (текстовые запросы + прямые карточки сущностей).
+    Suggest { query: String, provider: Option<String> },
     /// Профиль артиста (шапка, популярные треки, релизы, похожие).
     Artist {
         artist: ArtistId,
@@ -116,6 +123,8 @@ pub enum Cmd {
     },
     /// Следующая страница треков артиста по сохранённому курсору демона.
     ArtistTracksMore { artist: ArtistId },
+    /// Лента активности артиста (репосты / лайки SoundCloud).
+    ArtistFeed { artist: ArtistId, kind: ArtistFeedKind },
     /// Найти `ArtistSummary` по треку (из кэша/провайдера) или по имени + провайдеру.
     ArtistResolve {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,6 +133,16 @@ pub enum Cmd {
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         provider: Option<String>,
+    },
+    /// Поиск того же трека у альтернативного провайдера (`ytmusic` ↔ `soundcloud`).
+    FindAlt { track: TrackId },
+    /// Нативный текст песни (фолбэк YouTube Music `MPLYt_...`).
+    Lyrics { track: TrackId },
+    /// Гибридная лента рекомендаций `For You` (локальный вкус + кандидаты YTM/SC).
+    Recommend {
+        provider: Option<String>,
+        #[serde(default)]
+        refresh: bool,
     },
     /// Плейлисты библиотеки; `provider = None` — из всех.
     Library { provider: Option<String> },
@@ -223,11 +242,13 @@ impl Cmd {
             (Self::Library { .. }, Payload::Results(v)) if v.is_empty() => {
                 Payload::Playlists(Vec::new())
             }
-            (Self::LibraryTracks { .. } | Self::Liked { .. }, Payload::Results(v))
-                if v.is_empty() =>
-            {
-                Payload::Tracks(Vec::new())
-            }
+            (
+                Self::LibraryTracks { .. }
+                | Self::Liked { .. }
+                | Self::ArtistFeed { .. }
+                | Self::FindAlt { .. },
+                Payload::Results(v),
+            ) if v.is_empty() => Payload::Tracks(Vec::new()),
             (Self::Ratings, Payload::Results(v)) if v.is_empty() => Payload::Ratings(Vec::new()),
             (Self::Providers, Payload::Results(v)) if v.is_empty() => {
                 Payload::Providers(Vec::new())
@@ -274,6 +295,12 @@ pub enum Payload {
     Artist(ArtistProfile),
     /// Ответ на `ArtistResolve`: краткая карточка найденного артиста.
     ArtistResolved(ArtistResolved),
+    /// Гибридная лента рекомендаций `For You`.
+    Recommend(RecommendFeed),
+    /// Автодополнение поиска (запросы + прямые карточки).
+    Suggestions(Suggestions),
+    /// Текст песни (всегда несёт ключ `"text"`, поэтому не пересекается с `Catalog`).
+    Lyrics(LyricsResult),
     Providers(Vec<ProviderView>),
     Cache(CacheStats),
     Catalog(CatalogSource),
@@ -704,6 +731,8 @@ mod tests {
                 artist_id: None,
                 artist_refs: Vec::new(),
                 album_id: None,
+                plays: None,
+                year: None,
             })],
         };
         let response = line(&Response::Ok { id: 31, ok: Payload::Home(HomePage {
@@ -823,6 +852,8 @@ mod tests {
             artist_id: None,
             artist_refs: Vec::new(),
             album_id: None,
+            plays: None,
+            year: None,
         }
     }
 
@@ -911,6 +942,7 @@ mod tests {
             subtitle: None,
             art_url: None,
             track_count: Some(5),
+            page_url: None,
         }]);
         match serde_json::from_str::<Payload>(&line(&playlists)).expect("parse playlists") {
             Payload::Playlists(list) => {
@@ -957,6 +989,7 @@ mod tests {
                 name: "daryana".into(),
                 art_url: None,
                 subtitle: Some("1.6K followers · 8 tracks".into()),
+                page_url: None,
             },
         };
         let wire = line(&Response::Ok { id: 51, ok: Payload::ArtistResolved(resolved.clone()) });
@@ -965,6 +998,60 @@ mod tests {
                 assert_eq!(back, resolved);
             }
             other => panic!("artist_resolved degraded: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn recommend_suggestions_and_lyrics_payloads_survive_untagged() {
+        let feed = RecommendFeed {
+            summary: crate::model::TasteSummary {
+                cached_count: 10,
+                liked_count: 2,
+                played_count: 5,
+                top_artists: vec!["daryana".into()],
+                ytm_share: 70,
+                sc_share: 30,
+            },
+            personal_mix: vec![crate::model::RecommendedTrack {
+                track: track("r1"),
+                reason: "Because you replay daryana".into(),
+                score: 95,
+            }],
+            discover_unheard: vec![],
+            forgotten_gems: vec![],
+            artists_for_you: vec![],
+        };
+        let wire = line(&Response::Ok { id: 60, ok: Payload::Recommend(feed.clone()) });
+        match serde_json::from_str::<Frame>(&wire).expect("parse recommend") {
+            Frame::Response(Response::Ok { id: 60, ok: Payload::Recommend(back) }) => {
+                assert_eq!(back, feed);
+            }
+            other => panic!("recommend degraded: {other:?}"),
+        }
+
+        let sug = Suggestions {
+            queries: vec!["daryana".into()],
+            items: vec![SearchResult::Track(track("s1"))],
+        };
+        let wire = line(&Response::Ok { id: 61, ok: Payload::Suggestions(sug.clone()) });
+        match serde_json::from_str::<Frame>(&wire).expect("parse suggestions") {
+            Frame::Response(Response::Ok { id: 61, ok: Payload::Suggestions(back) }) => {
+                assert_eq!(back, sug);
+            }
+            other => panic!("suggestions degraded: {other:?}"),
+        }
+
+        for lyrics in [
+            LyricsResult { text: None, source: None },
+            LyricsResult { text: Some("line 1".into()), source: Some("LyricFind".into()) },
+        ] {
+            let wire = line(&Response::Ok { id: 62, ok: Payload::Lyrics(lyrics.clone()) });
+            match serde_json::from_str::<Frame>(&wire).expect("parse lyrics") {
+                Frame::Response(Response::Ok { id: 62, ok: Payload::Lyrics(back) }) => {
+                    assert_eq!(back, lyrics);
+                }
+                other => panic!("lyrics degraded: {other:?}"),
+            }
         }
     }
 }

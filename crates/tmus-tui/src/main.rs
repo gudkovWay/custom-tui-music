@@ -11,8 +11,8 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use tmus_core::model::{
-    ArtistId, EqState, LoopMode, PlaylistId, ProviderId, Rating, SearchKind, TrackId,
-    EQ_GAIN_LIMIT_DB,
+    ArtistFeedKind, ArtistId, EqState, LoopMode, PlaylistId, ProviderId, Rating, SearchKind,
+    TrackId, EQ_GAIN_LIMIT_DB,
 };
 use tmus_core::protocol::{Cmd, Payload};
 use tmus_core::Paths;
@@ -136,6 +136,22 @@ enum CliCmd {
     Radio { track: String },
     /// Перейти к треку очереди по индексу (0-базный) и играть.
     QueueGoto { index: usize },
+    /// Вставить треки сразу после текущего (Play Next), через запятую.
+    QueueNext { tracks: String },
+    /// Добавить треки в конец очереди, через запятую.
+    QueueAppend { tracks: String },
+    /// Удалить трек из очереди по 0-базному индексу.
+    QueueRm { index: usize },
+    /// Переместить трек в очереди с позиции `from` на позицию `to`.
+    QueueMove { from: usize, to: usize },
+    /// Очистить очередь.
+    QueueClear,
+    /// Сохранить текущую очередь в новый локальный плейлист.
+    QueueSave {
+        title: String,
+        #[arg(long)]
+        json: bool,
+    },
     Loop {
         mode: String,
     },
@@ -158,6 +174,14 @@ enum CliCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Автодополнение поиска (подсказки + прямые карточки артистов/треков).
+    Suggest {
+        query: String,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Профиль артиста: шапка, популярные треки, релизы и похожие.
     Artist {
         artist_id: String,
@@ -173,6 +197,14 @@ enum CliCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Лента активности артиста (репосты / лайки SoundCloud).
+    ArtistFeed {
+        artist_id: String,
+        #[arg(long, value_enum)]
+        kind: ArtistFeedKindArg,
+        #[arg(long)]
+        json: bool,
+    },
     /// Найти артиста по треку (`--track prov:id`) или по имени (`--name` + `--provider`).
     ArtistResolve {
         #[arg(long)]
@@ -181,6 +213,27 @@ enum CliCmd {
         name: Option<String>,
         #[arg(long)]
         provider: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Найти альтернативу трека у другого провайдера (`ytmusic` ↔ `soundcloud`).
+    FindAlt {
+        track: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Нативный текст песни (фолбэк YouTube Music).
+    Lyrics {
+        track: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Персональная лента `For You` (локальный вкус + кандидаты YTM/SC).
+    Recommend {
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        refresh: bool,
         #[arg(long)]
         json: bool,
     },
@@ -235,6 +288,8 @@ enum PlCmd {
         /// приложения; имя удалённого провайдера — нативный плейлист.
         #[arg(long)]
         provider: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Добавить трек в плейлист.
     Add { playlist_id: String, track: String },
@@ -265,8 +320,23 @@ const KEEPALIVE_LINE: &str = r#"{"event":"keepalive"}"#;
 /// набор значений задаёт clap, поэтому опечатка падает до похода в
 /// демон, а не превращается в пустой результат.
 #[derive(Clone, Copy, Debug, ValueEnum)]
+enum ArtistFeedKindArg {
+    Reposts,
+    Likes,
+}
+
+impl From<ArtistFeedKindArg> for ArtistFeedKind {
+    fn from(v: ArtistFeedKindArg) -> Self {
+        match v {
+            ArtistFeedKindArg::Reposts => Self::Reposts,
+            ArtistFeedKindArg::Likes => Self::Likes,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum SearchKindArg {
-    /// Треки, артисты и плейлисты параллельно за один запрос.
+    /// Треки, артисты, альбомы и плейлисты параллельно за один запрос.
     All,
     Tracks,
     Albums,
@@ -279,7 +349,12 @@ impl SearchKindArg {
     #[must_use]
     fn kinds(self) -> &'static [SearchKind] {
         match self {
-            Self::All => &[SearchKind::Tracks, SearchKind::Artists, SearchKind::Playlists],
+            Self::All => &[
+                SearchKind::Tracks,
+                SearchKind::Artists,
+                SearchKind::Albums,
+                SearchKind::Playlists,
+            ],
             Self::Tracks => &[SearchKind::Tracks],
             Self::Albums => &[SearchKind::Albums],
             Self::Artists => &[SearchKind::Artists],
@@ -421,9 +496,29 @@ async fn main() -> Result<()> {
         CliCmd::QueueGoto { index } => {
             return print_payload(client.call(Cmd::QueueGoto { index }).await?, false)
         }
+        CliCmd::QueueNext { tracks } => {
+            let ids = parse_track_id_csv(&tracks)?;
+            Cmd::QueueInsertNext { tracks: ids }
+        }
+        CliCmd::QueueAppend { tracks } => {
+            let ids = parse_track_id_csv(&tracks)?;
+            Cmd::QueueAppend { tracks: ids }
+        }
+        CliCmd::QueueRm { index } => Cmd::QueueRemove { index },
+        CliCmd::QueueMove { from, to } => Cmd::QueueMove { from, to },
+        CliCmd::QueueClear => Cmd::QueueClear,
+        CliCmd::QueueSave { title, json } => {
+            let payload = client.call(Cmd::QueueSave { title }).await?;
+            return print_payload(payload, json);
+        }
         CliCmd::Search { query, kind, provider, json } => {
             let provider = resolve_provider(&mut client, provider.as_deref()).await?;
             return run_search(&mut client, &query, kind, provider, json).await;
+        }
+        CliCmd::Suggest { query, provider, json } => {
+            let provider = resolve_provider(&mut client, provider.as_deref()).await?;
+            let cmd = Cmd::Suggest { query, provider };
+            return print_payload(client.call(cmd).await?, json);
         }
         CliCmd::Artist { artist_id, refresh, json } => {
             let cmd = Cmd::Artist { artist: parse_artist_id(&artist_id)?, refresh };
@@ -431,6 +526,13 @@ async fn main() -> Result<()> {
         }
         CliCmd::ArtistTracksMore { artist_id, json } => {
             let cmd = Cmd::ArtistTracksMore { artist: parse_artist_id(&artist_id)? };
+            return print_payload(client.call(cmd).await?, json);
+        }
+        CliCmd::ArtistFeed { artist_id, kind, json } => {
+            let cmd = Cmd::ArtistFeed {
+                artist: parse_artist_id(&artist_id)?,
+                kind: kind.into(),
+            };
             return print_payload(client.call(cmd).await?, json);
         }
         CliCmd::ArtistResolve { track, name, provider, json } => {
@@ -443,6 +545,19 @@ async fn main() -> Result<()> {
                 None => None,
             };
             let cmd = Cmd::ArtistResolve { track, name, provider };
+            return print_payload(client.call(cmd).await?, json);
+        }
+        CliCmd::FindAlt { track, json } => {
+            let cmd = Cmd::FindAlt { track: parse_track_id(&track)? };
+            return print_payload(client.call(cmd).await?, json);
+        }
+        CliCmd::Lyrics { track, json } => {
+            let cmd = Cmd::Lyrics { track: parse_track_id(&track)? };
+            return print_payload(client.call(cmd).await?, json);
+        }
+        CliCmd::Recommend { provider, refresh, json } => {
+            let provider = resolve_provider(&mut client, provider.as_deref()).await?;
+            let cmd = Cmd::Recommend { provider, refresh };
             return print_payload(client.call(cmd).await?, json);
         }
         CliCmd::PlayContext { tracks, start } => {
@@ -510,8 +625,12 @@ async fn main() -> Result<()> {
 /// (`Cmd::Library`).
 async fn run_pl(client: &mut client::Client, action: PlCmd) -> Result<()> {
     match action {
-        PlCmd::New { title, provider } => {
-            match client.call(Cmd::PlaylistCreate { title, provider }).await? {
+        PlCmd::New { title, provider, json } => {
+            let payload = client.call(Cmd::PlaylistCreate { title, provider }).await?;
+            if json {
+                return print_payload(payload, true);
+            }
+            match payload {
                 Payload::PlaylistCreated { playlist } => {
                     println!("{playlist}");
                     Ok(())
@@ -770,6 +889,53 @@ fn format_payload(payload: &Payload) -> String {
             Some(sub) => format!("{}: {} ({})", resolved.artist.id, resolved.artist.name, sub),
             None => format!("{}: {}", resolved.artist.id, resolved.artist.name),
         },
+        Payload::Recommend(feed) => {
+            let mut lines = vec![format!(
+                "Вкус: кэш {}, лайков {}, прослушано {}, YTM {}% / SC {}%",
+                feed.summary.cached_count,
+                feed.summary.liked_count,
+                feed.summary.played_count,
+                feed.summary.ytm_share,
+                feed.summary.sc_share,
+            )];
+            if !feed.personal_mix.is_empty() {
+                lines.push(format!("Personal Mix ({}):", feed.personal_mix.len()));
+                for r in feed.personal_mix.iter().take(10) {
+                    lines.push(format!(
+                        "  {} [{}]: {} — {} ({})",
+                        r.track.id, r.score, r.track.artist_line(), r.track.title, r.reason
+                    ));
+                }
+            }
+            if !feed.discover_unheard.is_empty() {
+                lines.push(format!("Discover ({}):", feed.discover_unheard.len()));
+                for r in feed.discover_unheard.iter().take(10) {
+                    lines.push(format!(
+                        "  {} [{}]: {} — {} ({})",
+                        r.track.id, r.score, r.track.artist_line(), r.track.title, r.reason
+                    ));
+                }
+            }
+            if !feed.forgotten_gems.is_empty() {
+                lines.push(format!("Vault Gems ({}):", feed.forgotten_gems.len()));
+                for r in feed.forgotten_gems.iter().take(5) {
+                    lines.push(format!("  {}: {} — {}", r.track.id, r.track.artist_line(), r.track.title));
+                }
+            }
+            lines.join("\n")
+        }
+        Payload::Suggestions(sug) => {
+            let mut lines = sug.queries.clone();
+            for item in &sug.items {
+                lines.push(format!("  {}", format_search_result(item)));
+            }
+            lines.join("\n")
+        }
+        Payload::Lyrics(lyrics) => match (&lyrics.text, &lyrics.source) {
+            (Some(text), Some(src)) => format!("{text}\n\n— {src}"),
+            (Some(text), None) => text.clone(),
+            (None, _) => "Текст песни не найден".to_owned(),
+        },
     }
 }
 
@@ -780,7 +946,9 @@ fn format_search_result(r: &tmus_core::model::SearchResult) -> String {
         tmus_core::model::SearchResult::Track(t) => {
             format!("{}: {} — {}", t.id, t.artist_line(), t.title)
         }
-        tmus_core::model::SearchResult::Playlist(p) => format!("{}: {}", p.id, p.title),
+        tmus_core::model::SearchResult::Album(p) | tmus_core::model::SearchResult::Playlist(p) => {
+            format!("{}: {}", p.id, p.title)
+        }
         tmus_core::model::SearchResult::Artist { provider, id, name, subtitle, .. } => match subtitle {
             Some(sub) => format!("{provider}:{id}: {name} ({sub})"),
             None => format!("{provider}:{id}: {name}"),
@@ -824,6 +992,19 @@ async fn run_events(paths: &Paths) -> Result<()> {
 pub fn parse_track_id(s: &str) -> Result<TrackId> {
     let (provider, id) = split_provider(s)?;
     Ok(TrackId::new(provider, id))
+}
+
+fn parse_track_id_csv(s: &str) -> Result<Vec<TrackId>> {
+    let ids = s
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(parse_track_id)
+        .collect::<Result<Vec<_>>>()?;
+    if ids.is_empty() {
+        bail!("пустой список треков: укажите хотя бы один prov:id");
+    }
+    Ok(ids)
 }
 
 pub fn parse_playlist_id(s: &str) -> Result<PlaylistId> {
@@ -1139,19 +1320,21 @@ mod tests {
     #[test]
     fn pl_subcommands_parse_ids_title_and_json_flag() {
         match Cli::try_parse_from(["tmus", "pl", "new", "Chill"]).expect("valid").cmd {
-            Some(CliCmd::Pl(PlCmd::New { title, provider })) => {
+            Some(CliCmd::Pl(PlCmd::New { title, provider, json })) => {
                 assert_eq!(title, "Chill");
                 // По умолчанию — локальный плейлист приложения.
                 assert_eq!(provider, None);
+                assert!(!json);
             }
             _ => panic!("ожидалась подкоманда pl new"),
         }
-        match Cli::try_parse_from(["tmus", "pl", "new", "Chill", "--provider", "ytmusic"])
+        match Cli::try_parse_from(["tmus", "pl", "new", "Chill", "--provider", "ytmusic", "--json"])
             .expect("valid")
             .cmd
         {
-            Some(CliCmd::Pl(PlCmd::New { provider, .. })) => {
+            Some(CliCmd::Pl(PlCmd::New { provider, json, .. })) => {
                 assert_eq!(provider.as_deref(), Some("ytmusic"));
+                assert!(json);
             }
             _ => panic!("ожидалась подкоманда pl new с провайдером"),
         }
@@ -1233,10 +1416,63 @@ mod tests {
         assert!(matches!(kind(&["tmus", "search", "test", "--kind", "albums"]), SearchKindArg::Albums));
         assert!(matches!(kind(&["tmus", "search", "test", "--kind", "artists"]), SearchKindArg::Artists));
         assert!(matches!(kind(&["tmus", "search", "test", "--kind", "playlists"]), SearchKindArg::Playlists));
-        // `all` — те же три вида, спрошенные именно в этом порядке.
+        // `all` — четыре вида в порядке склейки.
         assert!(matches!(kind(&["tmus", "search", "test", "--kind", "all"]), SearchKindArg::All));
-        let all: &[SearchKind] = &[SearchKind::Tracks, SearchKind::Artists, SearchKind::Playlists];
+        let all: &[SearchKind] = &[
+            SearchKind::Tracks,
+            SearchKind::Artists,
+            SearchKind::Albums,
+            SearchKind::Playlists,
+        ];
         assert_eq!(SearchKindArg::All.kinds(), all);
+    }
+
+    #[test]
+    fn phase3_subcommands_parse_correctly() {
+        assert!(matches!(
+            Cli::try_parse_from(["tmus", "queue-next", "ytmusic:a,soundcloud:b"]).unwrap().cmd,
+            Some(CliCmd::QueueNext { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tmus", "queue-append", "ytmusic:a"]).unwrap().cmd,
+            Some(CliCmd::QueueAppend { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tmus", "queue-rm", "2"]).unwrap().cmd,
+            Some(CliCmd::QueueRm { index: 2 })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tmus", "queue-move", "3", "1"]).unwrap().cmd,
+            Some(CliCmd::QueueMove { from: 3, to: 1 })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tmus", "queue-clear"]).unwrap().cmd,
+            Some(CliCmd::QueueClear)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tmus", "queue-save", "Night Mix", "--json"]).unwrap().cmd,
+            Some(CliCmd::QueueSave { json: true, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tmus", "suggest", "dary", "--json"]).unwrap().cmd,
+            Some(CliCmd::Suggest { json: true, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tmus", "artist-feed", "soundcloud:1464335983", "--kind", "reposts", "--json"]).unwrap().cmd,
+            Some(CliCmd::ArtistFeed { kind: ArtistFeedKindArg::Reposts, json: true, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tmus", "find-alt", "ytmusic:8Ll8jLFzRfo", "--json"]).unwrap().cmd,
+            Some(CliCmd::FindAlt { json: true, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tmus", "lyrics", "ytmusic:8Ll8jLFzRfo", "--json"]).unwrap().cmd,
+            Some(CliCmd::Lyrics { json: true, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tmus", "recommend", "--refresh", "--json"]).unwrap().cmd,
+            Some(CliCmd::Recommend { refresh: true, json: true, .. })
+        ));
     }
 
     #[test]

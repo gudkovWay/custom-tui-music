@@ -17,6 +17,7 @@ mod filler;
 mod mpris;
 mod orphan_sweep;
 mod persist;
+mod recommend;
 mod rpc;
 mod singleton;
 mod tray;

@@ -26,9 +26,11 @@ use tmus_provider::Registry;
 use tokio::sync::broadcast;
 
 use crate::catalog::{
-    resolve_catalog_source, ArtistCache, HomeCache, PlaylistQueueSession, RadioSession,
+    resolve_catalog_source, ArtistCache, ArtistFeedCache, HomeCache, PlaylistQueueSession,
+    RadioSession,
 };
 use crate::filler;
+use crate::recommend::RecommendCache;
 
 /// Сколько событий держится в шине для отстающего подписчика.
 ///
@@ -60,6 +62,10 @@ pub struct App {
     pub(crate) home_cache: tokio::sync::Mutex<Option<HomeCache>>,
     /// Кэш профилей артистов с TTL и курсорами догрузки треков.
     pub(crate) artist_cache: tokio::sync::Mutex<ArtistCache>,
+    /// Кэш лент активности артистов (репосты / лайки SoundCloud).
+    pub(crate) artist_feed_cache: tokio::sync::Mutex<ArtistFeedCache>,
+    /// Кэш гибридной ленты рекомендаций `For You` (15 мин TTL).
+    pub(crate) recommend_cache: tokio::sync::Mutex<RecommendCache>,
     /// Активная радио-сессия (`Cmd::PlayRadio`): провайдер, сид, курсор
     /// догрузки и флаги исчерпания/догрузки. tokio-замок: берётся в
     /// вахтёре и в обработчиках команд, сетевой заход идёт мимо него.
@@ -128,6 +134,8 @@ impl App {
             catalog_source: std::sync::Mutex::new(catalog_source),
             home_cache: tokio::sync::Mutex::new(None),
             artist_cache: tokio::sync::Mutex::new(ArtistCache::default()),
+            artist_feed_cache: tokio::sync::Mutex::new(ArtistFeedCache::default()),
+            recommend_cache: tokio::sync::Mutex::new(RecommendCache::default()),
             radio: tokio::sync::Mutex::new(None),
             liked_pager: tokio::sync::Mutex::new(()),
             radio_generation: std::sync::atomic::AtomicU64::new(0),
@@ -425,6 +433,81 @@ impl App {
                 self.emit(Event::QueueChanged { len, index });
                 Ok(Payload::Ack(Ack::default()))
             }
+            Cmd::QueueInsertNext { tracks } => {
+                let resolved = self.hydrate(&tracks)?;
+                let (len, index) = self
+                    .player
+                    .with_queue(|q| {
+                        q.insert_next(resolved);
+                        (q.len(), q.current_index())
+                    })
+                    .await;
+                self.emit(Event::QueueChanged { len, index });
+                Ok(Payload::Ack(Ack::default()))
+            }
+            Cmd::QueueRemove { index } => {
+                let outcome = self
+                    .player
+                    .with_queue(|q| {
+                        let was_current = q.current_index() == Some(index);
+                        if !q.remove(index) {
+                            return None;
+                        }
+                        Some((was_current, q.len(), q.current_index(), q.current().cloned()))
+                    })
+                    .await;
+                let Some((was_current, len, next_idx, next_track)) = outcome else {
+                    anyhow::bail!("в очереди нет позиции {index}");
+                };
+                self.emit(Event::QueueChanged { len, index: next_idx });
+                if was_current {
+                    match next_track {
+                        Some(t) => {
+                            let _ = self.play_known(&t.id).await;
+                        }
+                        None => {
+                            let _ = self.player.stop_playback().await;
+                            self.emit_state().await;
+                        }
+                    }
+                }
+                Ok(Payload::Ack(Ack::default()))
+            }
+            Cmd::QueueMove { from, to } => {
+                let res = self
+                    .player
+                    .with_queue(|q| {
+                        if !q.move_item(from, to) {
+                            return None;
+                        }
+                        Some((q.len(), q.current_index()))
+                    })
+                    .await;
+                let Some((len, index)) = res else {
+                    anyhow::bail!("индексы перемещения ({from} -> {to}) выходят за пределы очереди");
+                };
+                self.emit(Event::QueueChanged { len, index });
+                Ok(Payload::Ack(Ack::default()))
+            }
+            Cmd::QueueSave { title } => {
+                let tracks: Vec<Track> = self
+                    .player
+                    .with_queue(|q| q.tracks().to_vec())
+                    .await;
+                if tracks.is_empty() {
+                    anyhow::bail!("очередь пуста — нечего сохранять");
+                }
+                let playlist = self.with_cache(|c| -> anyhow::Result<_> {
+                    c.put_tracks(&tracks)?;
+                    let pl = c.local_playlist_create(&title)?;
+                    for t in &tracks {
+                        c.local_playlist_add(&pl.id, &t.id)?;
+                    }
+                    Ok(pl)
+                })?;
+                self.emit(Event::PlaylistsChanged);
+                Ok(Payload::PlaylistCreated { playlist: playlist.id })
+            }
             Cmd::QueueClear => {
                 // Явная замена контекста: хвост радио/плейлиста к пустой очереди
                 // не прирастает, и mpv останавливается с очисткой current/pending.
@@ -488,6 +571,10 @@ impl App {
                 release_memory();
                 Ok(Payload::Results(out))
             }
+            Cmd::Suggest { query, provider } => {
+                let out = self.suggest(&query, provider.as_deref()).await?;
+                Ok(Payload::Suggestions(out))
+            }
             Cmd::Artist { artist, refresh } => {
                 let out = self.artist(&artist, refresh).await?;
                 release_memory();
@@ -498,11 +585,30 @@ impl App {
                 release_memory();
                 Ok(Payload::TracksPage { tracks, next })
             }
+            Cmd::ArtistFeed { artist, kind } => {
+                let out = self.artist_feed(&artist, kind).await?;
+                release_memory();
+                Ok(Payload::Tracks(out))
+            }
             Cmd::ArtistResolve { track, name, provider } => {
                 let artist = self
                     .artist_resolve(track.as_ref(), name.as_deref(), provider.as_deref())
                     .await?;
                 Ok(Payload::ArtistResolved(ArtistResolved { artist }))
+            }
+            Cmd::FindAlt { track } => {
+                let out = self.find_alt(&track).await?;
+                release_memory();
+                Ok(Payload::Tracks(out))
+            }
+            Cmd::Lyrics { track } => {
+                let out = self.lyrics(&track).await?;
+                Ok(Payload::Lyrics(out))
+            }
+            Cmd::Recommend { provider, refresh } => {
+                let out = self.recommend(provider.as_deref(), refresh).await?;
+                release_memory();
+                Ok(Payload::Recommend(out))
             }
             Cmd::Library { provider } => {
                 let out = self.library(provider.as_deref()).await?;
@@ -818,6 +924,8 @@ impl App {
                 artist_id: None,
                 artist_refs: Vec::new(),
                 album_id: None,
+                plays: None,
+                year: None,
             });
             out.push(track);
         }
@@ -930,6 +1038,7 @@ mod tests {
                         name: query.to_owned(),
                         art_url: Some("https://img/artist.jpg".into()),
                         subtitle: Some("478K subscribers".into()),
+                        page_url: Some("https://music.youtube.com/channel/UCexact".into()),
                     },
                 ]),
                 tmus_core::model::SearchKind::Tracks => {
@@ -1017,6 +1126,7 @@ mod tests {
                 subtitle: None,
                 art_url: None,
                 track_count: Some(0),
+                page_url: None,
             })
         }
         async fn playlist_add(
@@ -1156,6 +1266,8 @@ mod tests {
             artist_id: None,
             artist_refs: Vec::new(),
             album_id: None,
+            plays: None,
+            year: None,
         }
     }
 
@@ -2452,5 +2564,89 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(matches!(results[0], tmus_core::model::SearchResult::Track(_)));
         assert!(matches!(results[1], tmus_core::model::SearchResult::Artist { .. }));
+    }
+
+    #[tokio::test]
+    async fn queue_power_ops_insert_next_remove_move_and_save() {
+        let (app, _provider, _dir) = app_full(false, false).await;
+        let ids = vec![
+            TrackId::new(ProviderId::YTMUSIC, "q0"),
+            TrackId::new(ProviderId::YTMUSIC, "q1"),
+        ];
+        app.handle(Cmd::PlayContext { tracks: ids, start: 0 })
+            .await
+            .expect("play context");
+        app.handle(Cmd::QueueInsertNext {
+            tracks: vec![TrackId::new(ProviderId::YTMUSIC, "q_next")],
+        })
+        .await
+        .expect("insert next");
+        let q = match app.handle(Cmd::Queue).await.expect("queue") {
+            Payload::Queue(q) => q,
+            other => panic!("expected queue, got {other:?}"),
+        };
+        assert_eq!(
+            q.tracks.iter().map(|t| t.id.id.as_str()).collect::<Vec<_>>(),
+            vec!["q0", "q_next", "q1"]
+        );
+
+        app.handle(Cmd::QueueMove { from: 2, to: 1 })
+            .await
+            .expect("move");
+        app.handle(Cmd::QueueRemove { index: 2 })
+            .await
+            .expect("remove");
+        let saved = match app
+            .handle(Cmd::QueueSave { title: "Saved Mix".into() })
+            .await
+            .expect("save")
+        {
+            Payload::PlaylistCreated { playlist } => playlist,
+            other => panic!("expected PlaylistCreated, got {other:?}"),
+        };
+        assert_eq!(saved.provider, ProviderId::LOCAL);
+        let saved_tracks = app
+            .with_cache(|c| c.local_playlist_tracks(&saved))
+            .expect("local playlist");
+        assert_eq!(saved_tracks.len(), 2);
+    }
+
+    #[test]
+    fn artist_ranking_puts_exact_matches_first_across_providers() {
+        let mut items = vec![
+            tmus_core::model::SearchResult::Artist {
+                provider: ProviderId::YTMUSIC,
+                id: "UCother".into(),
+                name: "Danya Milohin".into(),
+                art_url: None,
+                subtitle: None,
+                page_url: None,
+            },
+            tmus_core::model::SearchResult::Artist {
+                provider: ProviderId::SOUNDCLOUD,
+                id: "1464335983".into(),
+                name: "daryana".into(),
+                art_url: None,
+                subtitle: None,
+                page_url: None,
+            },
+            tmus_core::model::SearchResult::Artist {
+                provider: ProviderId::YTMUSIC,
+                id: "UCT5FQ".into(),
+                name: "daryana".into(),
+                art_url: None,
+                subtitle: None,
+                page_url: None,
+            },
+        ];
+        crate::catalog::rank_artists_in_results("daryana", &mut items);
+        let ids: Vec<&str> = items
+            .iter()
+            .filter_map(|r| match r {
+                tmus_core::model::SearchResult::Artist { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["UCT5FQ", "1464335983", "UCother"]);
     }
 }

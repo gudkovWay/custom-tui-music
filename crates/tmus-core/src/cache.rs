@@ -15,6 +15,7 @@
 //! не так, оборачивая его в `async`, — обманывать вызывающего. Где его
 //! крутить, решает демон.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,6 +26,26 @@ use crate::error::{CoreError, Result};
 use crate::model::{ArtistRef, Playlist, PlaylistId, ProviderId, Rating, Track, TrackId};
 use crate::paths::Paths;
 use crate::protocol::CacheStats;
+
+/// Локальная статистика прослушиваний трека для движка рекомендаций.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackStat {
+    pub play_count: u64,
+    pub finish_count: u64,
+    pub skip_count: u64,
+    pub total_listen_ms: u64,
+    pub last_played_at: i64,
+}
+
+/// Строка локального пула вкуса: трек + его оценка, статистика и время
+/// последнего доступа к аудио-кэшу (если трек закэширован офлайн).
+#[derive(Clone, Debug)]
+pub struct TasteRecord {
+    pub track: Track,
+    pub rating: Option<Rating>,
+    pub stat: Option<TrackStat>,
+    pub cached_at: Option<i64>,
+}
 
 /// Схема. Идемпотентна: `Cache::open` вызывается на каждом старте, а
 /// миграций пока нет — перезапись живых данных была бы их потерей.
@@ -44,6 +65,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     artist_id   TEXT,
     artist_refs TEXT,
     album_id    TEXT,
+    plays       INTEGER,
+    year        TEXT,
     PRIMARY KEY (provider, id)
 );
 
@@ -128,6 +151,18 @@ CREATE TABLE IF NOT EXISTS local_playlist_tracks (
 
 CREATE INDEX IF NOT EXISTS local_playlist_track_lookup
     ON local_playlist_tracks (playlist_id, track_provider, track_id);
+
+-- Локальная телеметрия воспроизведений для гибридного движка рекомендаций.
+CREATE TABLE IF NOT EXISTS track_stats (
+    provider        TEXT    NOT NULL,
+    id              TEXT    NOT NULL,
+    play_count      INTEGER NOT NULL DEFAULT 0,
+    finish_count    INTEGER NOT NULL DEFAULT 0,
+    skip_count      INTEGER NOT NULL DEFAULT 0,
+    total_listen_ms INTEGER NOT NULL DEFAULT 0,
+    last_played_at  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (provider, id)
+);
 ";
 
 /// Догрузка колонок для баз, созданных до ленивой пагинации плейлистов.
@@ -140,6 +175,8 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE tracks ADD COLUMN artist_id TEXT",
     "ALTER TABLE tracks ADD COLUMN artist_refs TEXT",
     "ALTER TABLE tracks ADD COLUMN album_id TEXT",
+    "ALTER TABLE tracks ADD COLUMN plays INTEGER",
+    "ALTER TABLE tracks ADD COLUMN year TEXT",
 ];
 
 /// Колонки трека в том порядке, в котором их читает [`track_from_row`].
@@ -147,14 +184,14 @@ const MIGRATIONS: &[&str] = &[
 /// перепутанные артист с альбомом, а не ошибка компиляции.
 const TRACK_COLUMNS: &str =
     "t.provider, t.id, t.title, t.artists, t.album, t.duration_ms, t.art_url, t.page_url, \
-     t.artist_id, t.artist_refs, t.album_id";
+     t.artist_id, t.artist_refs, t.album_id, t.plays, t.year";
 
 const TRACK_UPSERT: &str = "
 INSERT INTO tracks (
     provider, id, title, artists, album, duration_ms, art_url, page_url,
-    updated_at, artist_id, artist_refs, album_id
+    updated_at, artist_id, artist_refs, album_id, plays, year
 )
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
 ON CONFLICT (provider, id) DO UPDATE SET
     title       = excluded.title,
     artists     = excluded.artists,
@@ -165,7 +202,9 @@ ON CONFLICT (provider, id) DO UPDATE SET
     updated_at  = excluded.updated_at,
     artist_id   = COALESCE(excluded.artist_id, tracks.artist_id),
     artist_refs = COALESCE(excluded.artist_refs, tracks.artist_refs),
-    album_id    = COALESCE(excluded.album_id, tracks.album_id)";
+    album_id    = COALESCE(excluded.album_id, tracks.album_id),
+    plays       = COALESCE(excluded.plays, tracks.plays),
+    year        = COALESCE(excluded.year, tracks.year)";
 
 const PLAYLIST_COLUMNS: &str =
     "p.provider, p.id, p.title, p.subtitle, p.art_url, p.track_count";
@@ -298,6 +337,7 @@ impl Cache {
             subtitle: None,
             art_url: None,
             track_count: Some(0),
+            page_url: None,
         })
     }
 
@@ -350,6 +390,7 @@ impl Cache {
                     subtitle: None,
                     art_url: None,
                     track_count: u32::try_from(row.get::<_, i64>(2)?).ok(),
+                    page_url: None,
                 })
             })
             .map_err(|e| self.db_error(e))?;
@@ -444,7 +485,7 @@ impl Cache {
              WHERE r.kind = 'liked' ORDER BY r.updated_at DESC"
         );
         let mut stmt = self.conn.prepare(&sql).map_err(|e| self.db_error(e))?;
-        let rows = stmt.query_map([], |row| Ok((track_from_row(row)?, row.get(11)?)))
+        let rows = stmt.query_map([], |row| Ok((track_from_row(row)?, row.get(13)?)))
             .map_err(|e| self.db_error(e))?;
         collect(rows, |e| self.db_error(e))
     }
@@ -1124,9 +1165,164 @@ impl Cache {
             track.artist_id.as_deref(),
             artist_refs.as_deref(),
             track.album_id.as_deref(),
+            track.plays.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+            track.year.as_deref(),
         ])
         .map_err(|e| self.db_error(e))?;
         Ok(())
+    }
+
+    /// Зафиксировать старт прослушивания трека.
+    pub fn record_play_start(&self, id: &TrackId) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO track_stats (provider, id, play_count, last_played_at)
+                 VALUES (?1, ?2, 1, ?3)
+                 ON CONFLICT (provider, id) DO UPDATE SET
+                     play_count = track_stats.play_count + 1,
+                     last_played_at = excluded.last_played_at",
+                params![id.provider.as_str(), id.id.as_str(), now_secs()],
+            )
+            .map_err(|e| self.db_error(e))?;
+        Ok(())
+    }
+
+    /// Зафиксировать итог сессии трека (длительность, дослушивание или ранний скип).
+    pub fn record_track_session(
+        &self,
+        id: &TrackId,
+        listened_ms: u64,
+        finished: bool,
+        skipped: bool,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO track_stats
+                     (provider, id, play_count, finish_count, skip_count, total_listen_ms, last_played_at)
+                 VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (provider, id) DO UPDATE SET
+                     finish_count = track_stats.finish_count + excluded.finish_count,
+                     skip_count = track_stats.skip_count + excluded.skip_count,
+                     total_listen_ms = track_stats.total_listen_ms + excluded.total_listen_ms,
+                     last_played_at = MAX(track_stats.last_played_at, excluded.last_played_at)",
+                params![
+                    id.provider.as_str(),
+                    id.id.as_str(),
+                    i64::from(finished),
+                    i64::from(skipped),
+                    i64::try_from(listened_ms).unwrap_or(i64::MAX),
+                    now_secs(),
+                ],
+            )
+            .map_err(|e| self.db_error(e))?;
+        Ok(())
+    }
+
+    /// Статистика одного трека (для тестов и диагностики).
+    pub fn track_stat(&self, id: &TrackId) -> Result<Option<TrackStat>> {
+        self.conn
+            .query_row(
+                "SELECT play_count, finish_count, skip_count, total_listen_ms, last_played_at
+                 FROM track_stats WHERE provider = ?1 AND id = ?2",
+                params![id.provider.as_str(), id.id.as_str()],
+                |row| {
+                    Ok(TrackStat {
+                        play_count: to_u64(row.get(0)?),
+                        finish_count: to_u64(row.get(1)?),
+                        skip_count: to_u64(row.get(2)?),
+                        total_listen_ms: to_u64(row.get(3)?),
+                        last_played_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| self.db_error(e))
+    }
+
+    /// Все треки, по которым есть локальный сигнал вкуса (оценка, статистика
+    /// прослушиваний или скачанный офлайн-файл).
+    pub fn taste_pool(&self) -> Result<Vec<TasteRecord>> {
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS},
+                    r.kind,
+                    s.play_count, s.finish_count, s.skip_count, s.total_listen_ms, s.last_played_at,
+                    a.accessed_at
+             FROM tracks t
+             LEFT JOIN ratings r ON r.provider = t.provider AND r.id = t.id
+             LEFT JOIN track_stats s ON s.provider = t.provider AND s.id = t.id
+             LEFT JOIN audio a ON a.provider = t.provider AND a.id = t.id
+             WHERE r.kind IS NOT NULL OR s.play_count IS NOT NULL OR a.accessed_at IS NOT NULL"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| self.db_error(e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let track = track_from_row(row)?;
+                let rating = row
+                    .get::<_, Option<String>>(13)?
+                    .and_then(|k| rating_from_kind(&k));
+                let play_count: Option<i64> = row.get(14)?;
+                let stat = play_count.map(|pc| TrackStat {
+                    play_count: to_u64(pc),
+                    finish_count: to_u64(row.get::<_, Option<i64>>(15).ok().flatten().unwrap_or(0)),
+                    skip_count: to_u64(row.get::<_, Option<i64>>(16).ok().flatten().unwrap_or(0)),
+                    total_listen_ms: to_u64(row.get::<_, Option<i64>>(17).ok().flatten().unwrap_or(0)),
+                    last_played_at: row.get::<_, Option<i64>>(18).ok().flatten().unwrap_or(0),
+                });
+                let cached_at: Option<i64> = row.get(19)?;
+                Ok(TasteRecord {
+                    track,
+                    rating,
+                    stat,
+                    cached_at,
+                })
+            })
+            .map_err(|e| self.db_error(e))?;
+        collect(rows, |e| self.db_error(e))
+    }
+
+    /// Все известные локально ключи треков (кэшированные, оценённые, слушавшиеся)
+    /// — для строгого отбора `discover_unheard`.
+    pub fn all_known_track_keys(&self) -> Result<HashSet<TrackId>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT provider, id FROM audio
+                 UNION SELECT provider, id FROM ratings
+                 UNION SELECT provider, id FROM track_stats",
+            )
+            .map_err(|e| self.db_error(e))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| self.db_error(e))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            let (prov, id) = row.map_err(|e| self.db_error(e))?;
+            if let Some(provider) = ProviderId::from_name(&prov) {
+                out.insert(TrackId::new(provider, id));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Забытые локально закэшированные треки (офлайн 0мс), не дизлайкнутые,
+    /// отсортированные от самых давно не слушавшихся к более свежим.
+    pub fn forgotten_cached_tracks(&self, provider: Option<&str>, limit: usize) -> Result<Vec<Track>> {
+        let sql = format!(
+            "SELECT {TRACK_COLUMNS}
+             FROM audio a
+             JOIN tracks t ON t.provider = a.provider AND t.id = a.id
+             LEFT JOIN ratings r ON r.provider = a.provider AND r.id = a.id
+             LEFT JOIN track_stats s ON s.provider = a.provider AND s.id = a.id
+             WHERE (?1 IS NULL OR a.provider = ?1)
+               AND COALESCE(r.kind, '') != 'disliked'
+             ORDER BY COALESCE(s.last_played_at, a.accessed_at) ASC, a.accessed_at ASC
+             LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| self.db_error(e))?;
+        let rows = stmt
+            .query_map(params![provider, limit as i64], track_from_row)
+            .map_err(|e| self.db_error(e))?;
+        collect(rows, |e| self.db_error(e))
     }
 
     fn forget_audio(&self, provider: &str, id: &str) -> Result<()> {
@@ -1237,6 +1433,8 @@ fn track_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
         artist_id: row.get(8)?,
         artist_refs,
         album_id: row.get(10)?,
+        plays: row.get::<_, Option<i64>>(11)?.and_then(|v| u64::try_from(v).ok()),
+        year: row.get(12)?,
     })
 }
 
@@ -1250,6 +1448,7 @@ fn playlist_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Playlist> {
         track_count: row
             .get::<_, Option<i64>>(5)?
             .and_then(|count| u32::try_from(count).ok()),
+        page_url: None,
     })
 }
 
@@ -1351,6 +1550,8 @@ mod tests {
             artist_id: None,
             artist_refs: Vec::new(),
             album_id: None,
+            plays: None,
+            year: None,
         }
     }
 
@@ -1393,10 +1594,40 @@ mod tests {
                 ArtistRef { name: "Второй".to_owned(), id: Some("UC2".to_owned()) },
             ],
             album_id: Some("MPREb_1".to_owned()),
+            plays: Some(4_480_335),
+            year: Some("2024".to_owned()),
         };
 
         cache.put_tracks(std::slice::from_ref(&stored)).expect("put");
         assert_eq!(cache.track(&stored.id).expect("get"), Some(stored));
+    }
+
+    #[test]
+    fn track_stats_and_taste_pool_record_plays_finishes_and_skips() {
+        let (_dir, cache) = bench(u64::MAX);
+        let t1 = track(ProviderId::YTMUSIC, "v1", "Song 1");
+        let t2 = track(ProviderId::SOUNDCLOUD, "v2", "Song 2");
+        cache.put_tracks(&[t1.clone(), t2.clone()]).expect("put");
+        cache.set_rating(&t1.id, Rating::Liked).expect("like");
+        cache.record_play_start(&t1.id).expect("start");
+        cache.record_track_session(&t1.id, 92_000, true, false).expect("finish");
+        cache.record_play_start(&t2.id).expect("start2");
+        cache.record_track_session(&t2.id, 5_000, false, true).expect("skip");
+
+        let s1 = cache.track_stat(&t1.id).expect("stat").expect("present");
+        assert_eq!(s1.play_count, 1);
+        assert_eq!(s1.finish_count, 1);
+        assert_eq!(s1.skip_count, 0);
+        assert_eq!(s1.total_listen_ms, 92_000);
+
+        let s2 = cache.track_stat(&t2.id).expect("stat").expect("present");
+        assert_eq!(s2.skip_count, 1);
+
+        let pool = cache.taste_pool().expect("pool");
+        assert_eq!(pool.len(), 2);
+        let known = cache.all_known_track_keys().expect("known");
+        assert!(known.contains(&t1.id));
+        assert!(known.contains(&t2.id));
     }
 
     #[test]
@@ -1678,6 +1909,7 @@ mod tests {
             subtitle: None,
             art_url: None,
             track_count: Some(42),
+            page_url: None,
         };
         let from_sc = Playlist {
             id: PlaylistId::new(ProviderId::SOUNDCLOUD, "LM"),
@@ -1685,6 +1917,7 @@ mod tests {
             subtitle: None,
             art_url: None,
             track_count: None,
+            page_url: None,
         };
         cache
             .put_playlists(&[from_yt.clone(), from_sc.clone()])

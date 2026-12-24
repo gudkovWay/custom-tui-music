@@ -31,6 +31,14 @@ pub async fn run_state_watcher(app: Arc<App>) {
     let mut last_offline = initial.offline;
     let mut last_queue = (initial.queue_len, initial.queue_index);
 
+    // Телеметрия прослушиваний текущего трека для `track_stats`.
+    let mut listened_ms: u64 = 0;
+    let mut active_duration_ms: Option<u64> = initial
+        .duration
+        .or_else(|| initial.track.as_ref().and_then(|t| t.duration))
+        .map(|d| d.as_millis() as u64);
+    let mut play_recorded = false;
+
     loop {
         // Тик нужен позиции, сигнал — всему остальному: первый из двух
         // и будит цикл.
@@ -49,6 +57,21 @@ pub async fn run_state_watcher(app: Arc<App>) {
 
         let track = state.track.as_ref().map(|t| t.id.clone());
         if track != last_track {
+            if let Some(prev) = &last_track {
+                if play_recorded {
+                    let (finished, skipped) = classify_session(listened_ms, active_duration_ms);
+                    let _ = app.with_cache(|c| {
+                        c.record_track_session(prev, listened_ms, finished, skipped)
+                    });
+                }
+            }
+            listened_ms = 0;
+            active_duration_ms = state
+                .duration
+                .or_else(|| state.track.as_ref().and_then(|t| t.duration))
+                .map(|d| d.as_millis() as u64);
+            play_recorded = false;
+
             last_track = track;
             app.emit(Event::TrackChanged {
                 track: state.track.clone(),
@@ -60,8 +83,35 @@ pub async fn run_state_watcher(app: Arc<App>) {
             || state.last_error != last_error
             || state.offline != last_offline
         {
+            if state.status == PlaybackStatus::Stopped && play_recorded {
+                if let Some(cur) = &last_track {
+                    let (finished, skipped) = classify_session(listened_ms, active_duration_ms);
+                    let _ = app.with_cache(|c| {
+                        c.record_track_session(cur, listened_ms, finished, skipped)
+                    });
+                }
+                listened_ms = 0;
+                play_recorded = false;
+            }
             // Длительность, ошибка и флаг офлайн-кэша приезжают асинхронно.
             app.emit(Event::StateChanged { state: state.clone() });
+        }
+        if let Some(d) = state
+            .duration
+            .or_else(|| state.track.as_ref().and_then(|t| t.duration))
+        {
+            active_duration_ms = Some(d.as_millis() as u64);
+        }
+        if matches!(state.status, PlaybackStatus::Playing) {
+            if let Some(cur) = &last_track {
+                if !play_recorded {
+                    let _ = app.with_cache(|c| c.record_play_start(cur));
+                    play_recorded = true;
+                }
+            }
+            if ticked {
+                listened_ms = listened_ms.saturating_add(1_000);
+            }
         }
         last_status = state.status;
         last_duration = state.duration;
@@ -79,6 +129,22 @@ pub async fn run_state_watcher(app: Arc<App>) {
         }
         if let Some(position) = state.position {
             app.emit(Event::Position { position, duration: state.duration });
+        }
+    }
+}
+
+fn classify_session(listened_ms: u64, duration_ms: Option<u64>) -> (bool, bool) {
+    match duration_ms.filter(|&d| d > 0) {
+        Some(dur) => {
+            let ratio = listened_ms as f64 / dur as f64;
+            let finished = ratio >= 0.50 || listened_ms >= 90_000;
+            let skipped = !finished && ratio < 0.25 && listened_ms >= 1_000;
+            (finished, skipped)
+        }
+        None => {
+            let finished = listened_ms >= 45_000;
+            let skipped = listened_ms >= 1_000 && listened_ms < 15_000;
+            (finished, skipped)
         }
     }
 }

@@ -27,8 +27,9 @@ use tmus_core::CoreError;
 use tmus_core::config::Config;
 use tmus_core::cookies::CookieSource;
 use tmus_core::model::{
-    ArtistId, ArtistProfile, AuthStatus, CatalogCapabilities, HomePage, Playlist, PlaylistId,
-    ProviderId, RadioPage, Rating, SearchKind, SearchResult, StreamSource, Track, TrackId,
+    ArtistId, ArtistProfile, AuthStatus, CatalogCapabilities, HomePage, LyricsResult, Playlist,
+    PlaylistId, ProviderId, RadioPage, Rating, SearchKind, SearchResult, StreamSource,
+    Suggestions, Track, TrackId,
 };
 use tmus_provider::ytdlp::{YtDlp, YtDlpRequest};
 use tmus_provider::{Account, Catalog, Provider, ProviderError, Resolver, Result, TrackPage};
@@ -279,6 +280,23 @@ impl Catalog for YtMusic {
         Ok(parse::suggestions(&page))
     }
 
+    async fn suggest_rich(&self, query: &str) -> Result<Suggestions> {
+        let page = self.tube.suggest(query).await?;
+        Ok(parse::suggestions_rich(&page))
+    }
+
+    async fn lyrics(&self, track: &TrackId) -> Result<LyricsResult> {
+        if track.provider != self.id {
+            return Err(ProviderError::NoSuchTrack(track.clone()));
+        }
+        let next_page = self.tube.radio(&track.id).await?;
+        let Some(browse_id) = parse::lyrics_browse_id(&next_page) else {
+            return Ok(LyricsResult { text: None, source: None });
+        };
+        let page = self.tube.browse(&browse_id).await?;
+        Ok(parse::lyrics_from_browse(&page))
+    }
+
     async fn playlists(&self) -> Result<Vec<Playlist>> {
         let pages = self.tube.browse_pages(LIKED_PLAYLISTS_BROWSE).await?;
         Ok(pages.iter().flat_map(|page| parse::playlists(page)).collect())
@@ -439,12 +457,14 @@ impl Catalog for YtMusic {
         // Описание собирается локально: сервис в ответе отдаёт только id,
         // а ход за перечитыванием библиотеки ради одной строки не нужен.
         // Размер известен точно — плейлист создан пустым.
+        let page_url = Some(format!("https://music.youtube.com/playlist?list={id}"));
         Ok(Playlist {
             id: PlaylistId::new(self.id, id),
             title: title.to_owned(),
             subtitle: None,
             art_url: None,
             track_count: Some(0),
+            page_url,
         })
     }
 
@@ -737,12 +757,7 @@ impl Provider for YtMusic {
 /// Альбом выражается плейлистом (в модели нет типа «альбом»), поэтому
 /// `Albums` и `Playlists` проверяются одинаково — разделяет их сервис.
 fn matches_kind(result: &SearchResult, kind: SearchKind) -> bool {
-    matches!(
-        (kind, result),
-        (SearchKind::Tracks, SearchResult::Track(_))
-            | (SearchKind::Artists, SearchResult::Artist { .. })
-            | (SearchKind::Albums | SearchKind::Playlists, SearchResult::Playlist(_))
-    )
+    kind.matches_result(result)
 }
 
 /// Значение параметра из query-части URL. Нужно только для info-лога

@@ -1444,7 +1444,7 @@ fn search_items(app: &App) -> Vec<ListItem<'static>> {
         .filter_map(|&i| app.search_results.get(i))
         .map(|r| match r {
             SearchResult::Track(t) => track_line(t, current.as_ref(), app.ratings.get(&t.id), &app.badges),
-            SearchResult::Playlist(p) => {
+            SearchResult::Album(p) | SearchResult::Playlist(p) => {
                 let badge = badge_span(&app.badges, p.id.provider.as_str());
                 let text = format!("{}: {}", p.id, p.title);
                 match badge {
@@ -1582,6 +1582,7 @@ mod tests {
             subtitle: None,
             art_url: None,
             track_count: None,
+            page_url: None,
         }
     }
 
@@ -1700,6 +1701,8 @@ mod tests {
             artist_id: None,
             artist_refs: Vec::new(),
             album_id: None,
+            plays: None,
+            year: None,
         }
     }
 
@@ -1742,8 +1745,9 @@ mod tests {
                 subtitle: None,
                 art_url: None,
                 track_count: None,
+                page_url: None,
             }),
-            SearchResult::Artist { provider: ProviderId::YTMUSIC, id: "ar".into(), name: "ar".into(), art_url: None, subtitle: None },
+            SearchResult::Artist { provider: ProviderId::YTMUSIC, id: "ar".into(), name: "ar".into(), art_url: None, subtitle: None, page_url: None },
             SearchResult::Track(track("ytmusic:b")),
         ];
         let mut ratings = HashMap::new();

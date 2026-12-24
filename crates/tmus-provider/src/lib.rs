@@ -17,9 +17,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tmus_core::model::{
-    ArtistId, ArtistProfile, ArtistSummary, AuthStatus, CatalogCapabilities, HomePage, Playlist,
-    PlaylistId, ProviderId, RadioPage, Rating, SearchKind, SearchResult, StreamSource, Track,
-    TrackId,
+    ArtistFeedKind, ArtistId, ArtistProfile, ArtistSummary, AuthStatus, CatalogCapabilities,
+    HomePage, LyricsResult, Playlist, PlaylistId, ProviderId, RadioPage, Rating, SearchKind,
+    SearchResult, StreamSource, Suggestions, Track, TrackId,
 };
 
 pub mod ytdlp;
@@ -276,6 +276,35 @@ pub trait Catalog: Send + Sync {
     /// уходит в фолбэк поиска по имени артиста.
     async fn track_artist(&self, _track: &TrackId) -> Result<Option<ArtistSummary>> {
         Ok(None)
+    }
+
+    /// Расширенное автодополнение: текстовые запросы + прямые карточки сущностей.
+    /// Дефолт оборачивает [`Catalog::suggest`].
+    async fn suggest_rich(&self, query: &str) -> Result<Suggestions> {
+        Ok(Suggestions {
+            queries: self.suggest(query).await?,
+            items: Vec::new(),
+        })
+    }
+
+    /// Лента активности артиста (репосты / лайки SoundCloud).
+    async fn artist_feed(
+        &self,
+        _artist: &ArtistId,
+        _kind: ArtistFeedKind,
+    ) -> Result<Vec<Track>> {
+        Err(ProviderError::Unsupported {
+            provider: self.provider(),
+            what: "лента артиста",
+        })
+    }
+
+    /// Нативный текст песни (фолбэк YouTube Music `MPLYt_...`).
+    async fn lyrics(&self, _track: &TrackId) -> Result<LyricsResult> {
+        Err(ProviderError::Unsupported {
+            provider: self.provider(),
+            what: "текст песни",
+        })
     }
 
     /// Удалить плейлист аккаунта целиком.

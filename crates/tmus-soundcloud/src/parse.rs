@@ -101,6 +101,8 @@ pub(crate) fn track(v: &Value) -> Option<Track> {
         .get("permalink_url")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let plays = v.get("playback_count").and_then(Value::as_u64);
+    let year = extract_year_from_iso(v);
     let artist_refs = vec![ArtistRef {
         name: artist.clone(),
         id: artist_id.clone(),
@@ -116,6 +118,8 @@ pub(crate) fn track(v: &Value) -> Option<Track> {
         artist_id,
         artist_refs,
         album_id: None,
+        plays,
+        year,
     })
 }
 
@@ -130,12 +134,18 @@ pub(crate) fn playlist(v: &Value) -> Option<Playlist> {
         .and_then(Value::as_str)
         .or_else(|| user.get("avatar_url").and_then(Value::as_str))
         .map(hi_res_art);
+    let page_url = v
+        .get("permalink_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Some(Playlist {
         id: PlaylistId::new(PROVIDER, id),
         title,
         subtitle: user.get("username").and_then(Value::as_str).map(str::to_owned),
         art_url,
         track_count: v.get("track_count").and_then(Value::as_u64).map(|n| n as u32),
+        page_url,
     })
 }
 
@@ -150,12 +160,18 @@ pub(crate) fn artist(v: &Value) -> Option<SearchResult> {
         .filter(|s| !s.is_empty())
         .map(hi_res_art);
     let subtitle = artist_subtitle(v);
+    let page_url = v
+        .get("permalink_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Some(SearchResult::Artist {
         provider: PROVIDER,
         id,
         name,
         art_url,
         subtitle,
+        page_url,
     })
 }
 
@@ -170,11 +186,17 @@ pub(crate) fn artist_summary(v: &Value) -> Option<ArtistSummary> {
         .filter(|s| !s.is_empty())
         .map(hi_res_art);
     let subtitle = artist_subtitle(v);
+    let page_url = v
+        .get("permalink_url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Some(ArtistSummary {
         id: ArtistId::new(PROVIDER, id),
         name,
         art_url,
         subtitle,
+        page_url,
     })
 }
 
@@ -220,8 +242,20 @@ pub(crate) fn search_results(value: &Value) -> Vec<SearchResult> {
             // только когда она есть: `unwrap_or(item)` покрывает обе
             // формы. Замерено 21.09.2026 на /search/tracks.
             Some("track") => track(item.get("track").unwrap_or(item)).map(SearchResult::Track),
-            Some("playlist") | Some("album") => playlist(item.get("playlist").unwrap_or(item))
-                .map(SearchResult::Playlist),
+            Some("album") => {
+                playlist(item.get("playlist").unwrap_or(item)).map(SearchResult::Album)
+            }
+            Some("playlist") => {
+                let raw = item.get("playlist").unwrap_or(item);
+                let is_album = raw.get("is_album").and_then(Value::as_bool) == Some(true);
+                playlist(raw).map(|p| {
+                    if is_album {
+                        SearchResult::Album(p)
+                    } else {
+                        SearchResult::Playlist(p)
+                    }
+                })
+            }
             // user-объекты приходят и с `kind: "user"`, и без обёртки.
             _ => artist(item.get("user").unwrap_or(item)),
         })
@@ -366,6 +400,7 @@ pub(crate) fn artist_profile(
                 subtitle: pl.subtitle,
                 art_url: pl.art_url,
                 track_count: pl.track_count,
+                page_url: pl.page_url,
             });
         }
     }
@@ -476,6 +511,26 @@ pub(crate) fn stream_shelves(value: &Value) -> Vec<CatalogShelf> {
         });
     }
     shelves
+}
+
+/// Репосты треков из `GET stream/users/{id}`.
+#[must_use]
+pub(crate) fn stream_reposts(value: &Value) -> Vec<Track> {
+    value
+        .get("collection")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.contains("repost") && t.contains("track"))
+                })
+                .filter_map(|item| track(item.get("track").unwrap_or(item)))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Подсказки поисковой строки: `collection[].query`.

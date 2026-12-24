@@ -28,8 +28,9 @@ use tmus_core::config::Config;
 use tmus_core::cookies::CookieSource;
 use tmus_core::error::CoreError;
 use tmus_core::model::{
-    ArtistId, ArtistProfile, ArtistSummary, AuthStatus, CatalogCapabilities, HomePage, Playlist,
-    PlaylistId, ProviderId, Rating, SearchKind, SearchResult, StreamSource, Track, TrackId,
+    ArtistFeedKind, ArtistId, ArtistProfile, ArtistSummary, AuthStatus, CatalogCapabilities,
+    HomePage, Playlist, PlaylistId, ProviderId, RadioPage, Rating, SearchKind, SearchResult,
+    StreamSource, Track, TrackId,
 };
 use tmus_provider::ytdlp::{YtDlp, YtDlpRequest};
 use tmus_provider::{
@@ -429,6 +430,38 @@ impl Catalog for SoundCloud {
         let page = self.api.track_meta(&track.id).await?;
         Ok(page.get("user").and_then(parse::artist_summary))
     }
+
+    async fn radio(&self, seed: &TrackId, cursor: Option<&str>) -> Result<RadioPage> {
+        if seed.provider != self.id {
+            return Err(ProviderError::NoSuchTrack(seed.clone()));
+        }
+        let page = match cursor {
+            None => self.api.track_related(&seed.id, 20).await?,
+            Some(url) => self.api.get_url(url).await?,
+        };
+        let (tracks, next) = parse::collection_page(&page);
+        Ok(RadioPage { tracks, next })
+    }
+
+    async fn artist_feed(&self, artist: &ArtistId, kind: ArtistFeedKind) -> Result<Vec<Track>> {
+        if artist.provider != self.id {
+            return Err(ProviderError::Format {
+                provider: self.id,
+                reason: format!("чужой провайдер артиста: {}", artist.provider),
+            });
+        }
+        api::validate_sc_id(&artist.id)?;
+        match kind {
+            ArtistFeedKind::Reposts => {
+                let page = self.api.user_stream(&artist.id, 30).await?;
+                Ok(parse::stream_reposts(&page))
+            }
+            ArtistFeedKind::Likes => {
+                let page = self.api.user_track_likes(&artist.id, 30).await?;
+                Ok(parse::liked_of(&page).0)
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -537,6 +570,8 @@ mod tests {
             artist_id: None,
             artist_refs: Vec::new(),
             album_id: None,
+            plays: None,
+            year: None,
         });
         let pl = SearchResult::Playlist(Playlist {
             id: PlaylistId::new(ProviderId::SOUNDCLOUD, "2"),
@@ -544,6 +579,7 @@ mod tests {
             subtitle: None,
             art_url: None,
             track_count: None,
+            page_url: None,
         });
         let artist = SearchResult::Artist {
             provider: ProviderId::SOUNDCLOUD,
@@ -551,6 +587,7 @@ mod tests {
             name: "a".into(),
             art_url: None,
             subtitle: None,
+            page_url: None,
         };
 
         assert!(matches_kind(&track, SearchKind::Tracks));

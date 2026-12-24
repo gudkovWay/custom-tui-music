@@ -82,6 +82,113 @@ impl Queue {
         }
     }
 
+    /// Вставить треки сразу после текущего (Play Next), сохранив текущий
+    /// курсор и корректный порядок обхода при включённом shuffle.
+    pub fn insert_next(&mut self, tracks: Vec<Track>) {
+        if tracks.is_empty() {
+            return;
+        }
+        if self.tracks.is_empty() {
+            for t in tracks {
+                self.append(t);
+            }
+            return;
+        }
+        if self.shuffle {
+            let start = self.tracks.len();
+            let count = tracks.len();
+            self.tracks.extend(tracks);
+            let insert_at = match self.cursor {
+                Some(c) => (c + 1).min(self.order.len()),
+                None => 0,
+            };
+            self.order.splice(insert_at..insert_at, start..start + count);
+        } else {
+            let insert_at = match self.cursor {
+                Some(c) => (c + 1).min(self.tracks.len()),
+                None => 0,
+            };
+            self.tracks.splice(insert_at..insert_at, tracks);
+        }
+    }
+
+    /// Удалить трек по индексу в исходном списке, сохраняя инварианты
+    /// `cursor` и `order`.
+    pub fn remove(&mut self, index: usize) -> bool {
+        if index >= self.tracks.len() {
+            return false;
+        }
+        self.tracks.remove(index);
+        if self.tracks.is_empty() {
+            self.order.clear();
+            self.cursor = None;
+            return true;
+        }
+        if self.shuffle {
+            let ord_pos = self.order.iter().position(|&i| i == index);
+            if let Some(pos) = ord_pos {
+                self.order.remove(pos);
+                self.cursor = self.cursor.map(|c| {
+                    if pos < c {
+                        c - 1
+                    } else if pos == c {
+                        c.min(self.order.len() - 1)
+                    } else {
+                        c
+                    }
+                });
+            }
+            for i in &mut self.order {
+                if *i > index {
+                    *i -= 1;
+                }
+            }
+        } else {
+            self.cursor = self.cursor.map(|c| {
+                if index < c {
+                    c - 1
+                } else if index == c {
+                    c.min(self.tracks.len() - 1)
+                } else {
+                    c
+                }
+            });
+        }
+        true
+    }
+
+    /// Переместить трек с позиции `from` на позицию `to` в исходном списке,
+    /// сохранив текущий играющий трек.
+    pub fn move_item(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.tracks.len() || to >= self.tracks.len() {
+            return false;
+        }
+        if from == to {
+            return true;
+        }
+        let item = self.tracks.remove(from);
+        self.tracks.insert(to, item);
+        let remap = |idx: usize| -> usize {
+            if idx == from {
+                to
+            } else if from < to && idx > from && idx <= to {
+                idx - 1
+            } else if to < from && idx >= to && idx < from {
+                idx + 1
+            } else {
+                idx
+            }
+        };
+        if self.shuffle {
+            for i in &mut self.order {
+                *i = remap(*i);
+            }
+        } else {
+            self.cursor = self.cursor.map(remap);
+        }
+        true
+    }
+
     pub fn clear(&mut self) {
         self.tracks.clear();
         self.order.clear();
@@ -389,6 +496,8 @@ mod tests {
             artist_id: None,
             artist_refs: Vec::new(),
             album_id: None,
+            plays: None,
+            year: None,
         }
     }
 
@@ -735,5 +844,43 @@ mod tests {
             }
         }
         assert_eq!(count, 3, "ожидались все 3 трека");
+    }
+
+    #[test]
+    fn insert_next_places_tracks_right_after_current_in_normal_and_shuffle() {
+        let mut q = queue(&["ytmusic:a", "ytmusic:b", "ytmusic:c"]);
+        q.goto(0);
+        q.insert_next(vec![track("soundcloud:x")]);
+        assert_eq!(q.current().unwrap().id.id, "a");
+        assert_eq!(q.peek_next().unwrap().id.id, "x");
+        assert_next(&mut q, "x");
+        assert_next(&mut q, "b");
+
+        let mut qs = queue(&["ytmusic:a", "ytmusic:b", "ytmusic:c"]);
+        qs.goto(1);
+        qs.set_shuffle(true);
+        qs.insert_next(vec![track("soundcloud:y")]);
+        assert_eq!(qs.current().unwrap().id.id, "b");
+        assert_eq!(qs.peek_next().unwrap().id.id, "y");
+        assert_next(&mut qs, "y");
+    }
+
+    #[test]
+    fn remove_and_move_preserve_current_track_and_shuffle_invariants() {
+        let mut q = queue(&["ytmusic:a", "ytmusic:b", "ytmusic:c", "ytmusic:d"]);
+        q.goto(2); // "c"
+        assert!(q.remove(0)); // removes "a" -> current stays "c" at index 1
+        assert_eq!(q.current().unwrap().id.id, "c");
+        assert_eq!(q.current_index(), Some(1));
+
+        assert!(q.move_item(1, 0)); // moves "c" to 0
+        assert_eq!(q.current().unwrap().id.id, "c");
+        assert_eq!(q.current_index(), Some(0));
+
+        q.set_shuffle(true);
+        assert!(q.remove(2)); // removes "d"
+        assert_eq!(q.current().unwrap().id.id, "c");
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.playback_order().len(), 2);
     }
 }

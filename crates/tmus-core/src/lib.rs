@@ -22,8 +22,9 @@ pub mod protocol;
 
 pub use error::{CoreError, Result};
 pub use model::{
-    ArtistId, ArtistProfile, ArtistRef, ArtistRelease, ArtistSummary, AuthStatus, EqState,
-    LoopMode, PlaybackStatus, Playlist, PlaylistId, ProviderId, Rating, ReleaseKind, SearchKind,
-    SearchResult, StreamSource, Track, TrackId, EQ_FREQUENCIES_HZ,
+    ArtistFeedKind, ArtistId, ArtistProfile, ArtistRef, ArtistRelease, ArtistSummary, AuthStatus,
+    EqState, LoopMode, LyricsResult, PlaybackStatus, Playlist, PlaylistId, ProviderId, Rating,
+    RecommendFeed, RecommendedArtist, RecommendedTrack, ReleaseKind, SearchKind, SearchResult,
+    StreamSource, Suggestions, TasteSummary, Track, TrackId, EQ_FREQUENCIES_HZ,
 };
 pub use paths::{APP, MPRIS_BUS_NAME, Paths};

@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tmus_core::model::{
-    ArtistId, ArtistProfile, ArtistRef, ArtistRelease, ArtistSummary, CatalogShelf, Playlist,
-    PlaylistId, ProviderId, ReleaseKind, SearchResult, Track, TrackId,
+    ArtistId, ArtistProfile, ArtistRef, ArtistRelease, ArtistSummary, CatalogShelf, LyricsResult,
+    Playlist, PlaylistId, ProviderId, ReleaseKind, SearchResult, Suggestions, Track, TrackId,
 };
 
 const PROVIDER: ProviderId = ProviderId::YTMUSIC;
@@ -36,7 +36,19 @@ const ALBUM_BROWSE_PREFIX: &str = "MPREb_";
 /// по точке» недостаточно, нужны границы run'ов.
 const SEPARATOR: char = '•';
 
-/// browse-id для запроса треков плейлиста или альбома (`MPREb_...` идёт напрямую).
+/// Прямая браузерная ссылка на плейлист или альбом YouTube Music.
+fn ytm_collection_url(id: &str) -> String {
+    if id.starts_with(ALBUM_BROWSE_PREFIX) {
+        format!("https://music.youtube.com/browse/{id}")
+    } else {
+        format!("https://music.youtube.com/playlist?list={id}")
+    }
+}
+
+/// Прямая браузерная ссылка на канал артиста YouTube Music.
+fn ytm_artist_url(id: &str) -> String {
+    format!("{CHANNEL_URL}{id}")
+}
 #[must_use]
 pub(crate) fn playlist_browse_id(playlist_id: &str) -> String {
     if playlist_id.starts_with(BROWSE_PREFIX) || playlist_id.starts_with(ALBUM_BROWSE_PREFIX) {
@@ -239,17 +251,19 @@ pub(crate) fn search_results(page: &Value) -> Vec<SearchResult> {
             let page_type = page_type.as_deref().unwrap_or_default();
             if page_type.contains("ARTIST") {
                 if !row.browse_id.is_empty() {
+                    let page_url = Some(ytm_artist_url(&row.browse_id));
                     results.push(SearchResult::Artist {
                         provider: PROVIDER,
                         id: row.browse_id,
                         name: row.title,
                         art_url: row.art_url,
                         subtitle: row.subtitle,
+                        page_url,
                     });
                 }
             } else if page_type.contains("ALBUM") {
                 if let Some(album) = album_of(row) {
-                    results.push(SearchResult::Playlist(album));
+                    results.push(SearchResult::Album(album));
                 }
             } else if let Some(playlist) = playlist_of(row) {
                 results.push(SearchResult::Playlist(playlist));
@@ -285,15 +299,17 @@ fn two_row_result(row: TwoRow) -> Option<SearchResult> {
         if row.browse_id.is_empty() {
             return None;
         }
+        let page_url = Some(ytm_artist_url(&row.browse_id));
         Some(SearchResult::Artist {
             provider: PROVIDER,
             id: row.browse_id,
             name: row.title,
             art_url: row.art_url,
             subtitle: row.subtitle,
+            page_url,
         })
     } else if album {
-        album_of(row).map(SearchResult::Playlist)
+        album_of(row).map(SearchResult::Album)
     } else if is_playlist(&row) {
         playlist_of(row).map(SearchResult::Playlist)
     } else {
@@ -406,6 +422,8 @@ fn track_from_panel(item: &Value) -> Option<Track> {
         artist_id,
         artist_refs: credited.artist_refs,
         album_id: credited.album_id,
+        plays: None,
+        year: None,
     })
 }
 
@@ -459,7 +477,9 @@ pub(crate) fn home(page: &Value) -> Vec<CatalogShelf> {
                         }
                         let row = two_row(entry)?;
                         match two_row_result(row) {
-                            Some(result @ SearchResult::Playlist(_)) => Some(result),
+                            Some(result @ (SearchResult::Playlist(_) | SearchResult::Album(_))) => {
+                                Some(result)
+                            }
                             _ => None,
                         }
                     } else {
@@ -503,6 +523,8 @@ fn track_from_two_row(item: &Value) -> Option<Track> {
         artist_id,
         artist_refs: credited.artist_refs,
         album_id: credited.album_id,
+        plays: None,
+        year: None,
     })
 }
 
@@ -523,6 +545,52 @@ pub(crate) fn suggestions(page: &Value) -> Vec<String> {
         }
     }
     found
+}
+
+/// Расширенные подсказки поиска: текстовые запросы + прямые карточки
+/// артистов/треков, которые InnerTube отдаёт в том же ответе за ~250 мс.
+pub(crate) fn suggestions_rich(page: &Value) -> Suggestions {
+    Suggestions {
+        queries: suggestions(page),
+        items: search_results(page),
+    }
+}
+
+/// browseId вкладки `Lyrics` (`MPLYt_...`) из ответа `next`.
+pub(crate) fn lyrics_browse_id(next_page: &Value) -> Option<String> {
+    renderers(next_page, "tabRenderer")
+        .into_iter()
+        .find_map(|tab| {
+            let bid = tab
+                .pointer("/endpoint/browseEndpoint/browseId")
+                .and_then(Value::as_str)?;
+            bid.starts_with("MPLYt").then(|| bid.to_owned())
+        })
+}
+
+/// Текст песни и источник из `browse("MPLYt_...")`.
+pub(crate) fn lyrics_from_browse(page: &Value) -> LyricsResult {
+    for shelf in renderers(page, "musicDescriptionShelfRenderer") {
+        let text = shelf
+            .get("description")
+            .map(runs_text)
+            .filter(|s| !s.is_empty());
+        if text.is_some() {
+            let source = shelf
+                .get("footer")
+                .map(runs_text)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    s.strip_prefix("Source: ")
+                        .or_else(|| s.strip_prefix("Source:"))
+                        .unwrap_or(&s)
+                        .trim()
+                        .to_owned()
+                });
+            return LyricsResult { text, source };
+        }
+    }
+    LyricsResult { text: None, source: None }
 }
 
 /// Курсор browse/search. Home отдаёт продолжение списка секций, а не
@@ -625,6 +693,8 @@ fn track_from_responsive(item: &Value) -> Option<Track> {
         artist_id,
         artist_refs: credited.artist_refs,
         album_id: credited.album_id,
+        plays: None,
+        year: None,
     })
 }
 
@@ -1029,6 +1099,7 @@ fn playlist_of(row: TwoRow) -> Option<Playlist> {
         subtitle: row.subtitle,
         art_url: row.art_url,
         track_count,
+        page_url: Some(ytm_collection_url(id)),
     })
 }
 
@@ -1040,12 +1111,14 @@ fn playlist_of(row: TwoRow) -> Option<Playlist> {
 /// Нет этого id — запись пропускается: открыть её всё равно нечем.
 fn album_of(row: TwoRow) -> Option<Playlist> {
     let id = row.audio_playlist_id.filter(|id| !id.is_empty())?;
+    let page_url = Some(ytm_collection_url(&id));
     Some(Playlist {
         id: PlaylistId::new(PROVIDER, id),
         title: row.title,
         subtitle: row.subtitle,
         art_url: row.art_url,
         track_count: None,
+        page_url,
     })
 }
 
@@ -1210,11 +1283,13 @@ pub(crate) fn artist_profile(artist_id: &str, page: &Value) -> Option<ArtistProf
                 let pt = row.page_type.as_deref().unwrap_or_default();
                 if pt.contains("ARTIST") {
                     if !row.browse_id.is_empty() && seen_related.insert(row.browse_id.clone()) {
+                        let page_url = Some(ytm_artist_url(&row.browse_id));
                         related_artists.push(ArtistSummary {
                             id: ArtistId::new(PROVIDER, row.browse_id),
                             name: row.title,
                             art_url: row.art_url,
                             subtitle: row.subtitle,
+                            page_url,
                         });
                     }
                 } else if pt.contains("ALBUM") {
@@ -1230,6 +1305,7 @@ pub(crate) fn artist_profile(artist_id: &str, page: &Value) -> Option<ArtistProf
                     }
                     let kind = classify_ytm_release(&shelf_title, row.subtitle.as_deref());
                     let year = extract_year(row.subtitle.as_deref());
+                    let page_url = Some(ytm_collection_url(&release_id));
                     releases.push(ArtistRelease {
                         id: PlaylistId::new(PROVIDER, release_id),
                         title: row.title,
@@ -1238,6 +1314,7 @@ pub(crate) fn artist_profile(artist_id: &str, page: &Value) -> Option<ArtistProf
                         subtitle: row.subtitle,
                         art_url: row.art_url,
                         track_count: None,
+                        page_url,
                     });
                 } else if is_playlist(&row) {
                     let Some(pl_id) = playlist_id_from_browse(&row.browse_id) else {
@@ -1247,6 +1324,7 @@ pub(crate) fn artist_profile(artist_id: &str, page: &Value) -> Option<ArtistProf
                         continue;
                     }
                     let count = track_count(row.subtitle.as_deref());
+                    let page_url = Some(ytm_collection_url(pl_id));
                     releases.push(ArtistRelease {
                         id: PlaylistId::new(PROVIDER, pl_id),
                         title: row.title,
@@ -1255,6 +1333,7 @@ pub(crate) fn artist_profile(artist_id: &str, page: &Value) -> Option<ArtistProf
                         subtitle: row.subtitle,
                         art_url: row.art_url,
                         track_count: count,
+                        page_url,
                     });
                 }
             }
@@ -1757,7 +1836,7 @@ mod tests {
             } });
         let page = json!({ "contents": [carousel("New releases", None, json!([album]))] });
         let shelves = home(&page);
-        let SearchResult::Playlist(album) = &shelves[0].items[0] else {
+        let SearchResult::Album(album) = &shelves[0].items[0] else {
             panic!("expected playable album");
         };
         assert_eq!(album.id.id, "OLAK5uy_album");
@@ -1858,8 +1937,10 @@ mod tests {
             .items
             .iter()
             .map(|result| match result {
-                SearchResult::Playlist(playlist) => playlist.id.id.clone(),
-                other => panic!("ожидался плейлист, получено: {other:?}"),
+                SearchResult::Playlist(playlist) | SearchResult::Album(playlist) => {
+                    playlist.id.id.clone()
+                }
+                other => panic!("ожидался плейлист/альбом, получено: {other:?}"),
             })
             .collect();
         assert_eq!(ids, ["PLhome1", "RDAMVMalbum1"]);

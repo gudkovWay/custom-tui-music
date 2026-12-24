@@ -609,6 +609,51 @@ impl Api {
         )
         .await
     }
+
+    /// Похожие треки для бесконечного радио SoundCloud (`GET tracks/{id}/related`).
+    pub async fn track_related(&self, id: &str, limit: u32) -> Result<Value, ProviderError> {
+        validate_sc_id(id)?;
+        let path = format!("tracks/{id}/related");
+        let limit_s = limit.to_string();
+        self.request(
+            reqwest::Method::GET,
+            &path,
+            &[("limit", &limit_s), ("linked_partitioning", "1")],
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Лента активности пользователя (репосты + загрузки: `GET stream/users/{id}`).
+    pub async fn user_stream(&self, id: &str, limit: u32) -> Result<Value, ProviderError> {
+        validate_sc_id(id)?;
+        let path = format!("stream/users/{id}");
+        let limit_s = limit.to_string();
+        self.request(
+            reqwest::Method::GET,
+            &path,
+            &[("limit", &limit_s), ("linked_partitioning", "1")],
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// Лайки конкретного артиста/пользователя (`GET users/{id}/track_likes`).
+    pub async fn user_track_likes(&self, id: &str, limit: u32) -> Result<Value, ProviderError> {
+        validate_sc_id(id)?;
+        let path = format!("users/{id}/track_likes");
+        let limit_s = limit.to_string();
+        self.request(
+            reqwest::Method::GET,
+            &path,
+            &[("limit", &limit_s), ("linked_partitioning", "1")],
+            None,
+            false,
+        )
+        .await
+    }
 }
 
 pub(crate) fn validate_sc_id(id: &str) -> Result<(), ProviderError> {

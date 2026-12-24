@@ -3,8 +3,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tmus_core::model::{
-    ArtistId, ArtistProfile, ArtistSummary, CatalogShelf, HomePage, PlaybackStatus, Playlist,
-    PlaylistId, ProviderId, Rating, SearchKind, SearchResult, Track, TrackId,
+    ArtistFeedKind, ArtistId, ArtistProfile, ArtistSummary, CatalogShelf, HomePage, LyricsResult,
+    PlaybackStatus, Playlist, PlaylistId, ProviderId, Rating, SearchKind, SearchResult,
+    Suggestions, Track, TrackId,
 };
 use tmus_core::protocol::{CatalogSource, Event, ProviderView};
 
@@ -92,6 +93,70 @@ pub(crate) struct HomeCache {
     next_cursor: u64,
 }
 
+/// Кэш лент активности артистов (`reposts`/`likes`) с 10-минутным TTL.
+#[derive(Default)]
+pub(crate) struct ArtistFeedCache {
+    entries: HashMap<(ArtistId, ArtistFeedKind), (Instant, Vec<Track>)>,
+}
+
+impl ArtistFeedCache {
+    fn evict_if_full(&mut self) {
+        if self.entries.len() < ARTIST_CACHE_MAX {
+            return;
+        }
+        if let Some(oldest) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+/// Упорядочить артистов в выдаче поиска по точности совпадения с запросом:
+/// exact (0) → prefix (1) → contains (2) → other (3), внутри тира — YTM первым.
+/// Не-артисты сохраняют свои позиции и относительный порядок.
+pub(crate) fn rank_artists_in_results(query: &str, results: &mut [SearchResult]) {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return;
+    }
+    let artist_positions: Vec<usize> = results
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| matches!(r, SearchResult::Artist { .. }).then_some(i))
+        .collect();
+    if artist_positions.len() <= 1 {
+        return;
+    }
+    let mut artists: Vec<(usize, SearchResult)> = artist_positions
+        .iter()
+        .enumerate()
+        .map(|(orig_idx, &pos)| (orig_idx, results[pos].clone()))
+        .collect();
+    artists.sort_by_key(|(orig_idx, item)| match item {
+        SearchResult::Artist { provider, name, .. } => {
+            let lower = name.trim().to_lowercase();
+            let tier: u8 = if lower == q {
+                0
+            } else if lower.starts_with(&q) {
+                1
+            } else if lower.contains(&q) {
+                2
+            } else {
+                3
+            };
+            (tier, *provider != ProviderId::YTMUSIC, *orig_idx)
+        }
+        _ => (4, true, *orig_idx),
+    });
+    for (pos, (_, item)) in artist_positions.into_iter().zip(artists) {
+        results[pos] = item;
+    }
+}
+
 /// Слияние страниц домашней ленты: полки с одинаковым заголовком и
 /// подзаголовком склеиваются, карточки-дубликаты (по каноническому id
 /// результата) выбрасываются. Порядок страниц на входе — порядок
@@ -126,6 +191,7 @@ fn merge_home_pages(pages: Vec<HomePage>) -> HomePage {
 fn search_result_key(result: &SearchResult) -> String {
     match result {
         SearchResult::Track(track) => format!("t:{}", track.id),
+        SearchResult::Album(album) => format!("al:{}", album.id),
         SearchResult::Playlist(playlist) => format!("p:{}", playlist.id),
         SearchResult::Artist { provider, id, .. } => format!("a:{}:{id}", provider.as_str()),
     }
@@ -294,6 +360,7 @@ impl App {
                 }
             }
         }
+        rank_artists_in_results(query, &mut out);
         self.remember(&out)?;
         Ok(out)
     }
@@ -329,8 +396,188 @@ impl App {
                 }
             }
         }
+        rank_artists_in_results(query, &mut out);
         self.remember(&out)?;
         Ok(out)
+    }
+
+    /// Параллельное автодополнение (текстовые подсказки + прямые карточки).
+    pub(crate) async fn suggest(
+        &self,
+        query: &str,
+        provider: Option<&str>,
+    ) -> anyhow::Result<Suggestions> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Suggestions::default());
+        }
+        let targets = self.targets(provider)?;
+        let results = futures_util::future::join_all(
+            targets
+                .iter()
+                .map(|target| async move { (*target, target.catalog().suggest_rich(trimmed).await) }),
+        )
+        .await;
+        let mut queries: Vec<String> = Vec::new();
+        let mut seen_q: HashSet<String> = HashSet::new();
+        let mut items: Vec<SearchResult> = Vec::new();
+        let mut seen_items: HashSet<String> = HashSet::new();
+        for (target, res) in results {
+            match res {
+                Ok(part) => {
+                    for q in part.queries {
+                        if seen_q.insert(q.to_lowercase()) {
+                            queries.push(q);
+                        }
+                    }
+                    for item in part.items {
+                        if seen_items.insert(search_result_key(&item)) {
+                            items.push(item);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(provider = %target.id(), %err, "подсказки не прочитались");
+                }
+            }
+        }
+        if !items.is_empty() {
+            self.remember(&items)?;
+        }
+        Ok(Suggestions { queries, items })
+    }
+
+    /// Лента активности артиста (репосты / лайки SoundCloud) с 10-минутным TTL.
+    pub(crate) async fn artist_feed(
+        &self,
+        id: &ArtistId,
+        kind: ArtistFeedKind,
+    ) -> anyhow::Result<Vec<Track>> {
+        let cache_key = (id.clone(), kind);
+        {
+            let guard = self.artist_feed_cache.lock().await;
+            if let Some((at, tracks)) = guard.entries.get(&cache_key) {
+                if at.elapsed().as_secs() < ARTIST_TTL_SECS {
+                    return Ok(tracks.clone());
+                }
+            }
+        }
+        let provider = self
+            .registry
+            .get(id.provider)
+            .ok_or_else(|| anyhow::anyhow!("провайдер {} не подключён", id.provider))?;
+        let tracks = match provider.catalog().artist_feed(id, kind).await {
+            Ok(tracks) => tracks,
+            Err(tmus_provider::ProviderError::Unsupported { .. }) => Vec::new(),
+            Err(err) => {
+                tracing::warn!(artist = %id, ?kind, %err, "лента артиста не прочиталась");
+                self.report_auth_after_reauth(provider, &err).await;
+                return Err(err.into());
+            }
+        };
+        if !tracks.is_empty() {
+            self.with_cache(|c| c.put_tracks(&tracks))?;
+        }
+        let mut guard = self.artist_feed_cache.lock().await;
+        guard.evict_if_full();
+        guard.entries.insert(cache_key, (Instant::now(), tracks.clone()));
+        Ok(tracks)
+    }
+
+    /// Кросс-провайдерный поиск альтернативы трека (`ytmusic` ↔ `soundcloud`),
+    /// отранжированный по близости названия и длительности (±10с).
+    pub(crate) async fn find_alt(&self, track_id: &TrackId) -> anyhow::Result<Vec<Track>> {
+        let other = match track_id.provider {
+            ProviderId::YTMUSIC => ProviderId::SOUNDCLOUD,
+            ProviderId::SOUNDCLOUD => ProviderId::YTMUSIC,
+            _ => anyhow::bail!("альтернативный провайдер не определён для {}", track_id.provider),
+        };
+        let Some(cached) = self.with_cache(|c| c.track(track_id))? else {
+            anyhow::bail!("метаданные трека {track_id} не найдены в кэше");
+        };
+        let artist = cached.artists.first().map(String::as_str).unwrap_or("");
+        let query = if artist.is_empty() {
+            cached.title.clone()
+        } else {
+            format!("{artist} {}", cached.title)
+        };
+        let found = self
+            .search(&query, SearchKind::Tracks, Some(other.as_str()))
+            .await?;
+        let target_title = cached.title.to_lowercase();
+        let target_artist = artist.to_lowercase();
+        let target_dur = cached.duration.map(|d| d.as_secs() as i64);
+        let tokenize = |s: &str| -> HashSet<String> {
+            s.split(|c: char| !c.is_alphanumeric())
+                .map(str::to_lowercase)
+                .filter(|w| w.chars().count() >= 2)
+                .collect()
+        };
+        let target_tokens = tokenize(&target_title);
+
+        let mut scored: Vec<(i64, Track)> = found
+            .into_iter()
+            .filter_map(|r| match r {
+                SearchResult::Track(t) => Some(t),
+                _ => None,
+            })
+            .map(|t| {
+                let mut score: i64 = 0;
+                let cand_title = t.title.to_lowercase();
+                if cand_title == target_title {
+                    score += 100;
+                } else if cand_title.contains(&target_title) || target_title.contains(&cand_title) {
+                    score += 60;
+                }
+                let cand_tokens = tokenize(&cand_title);
+                let union = target_tokens.union(&cand_tokens).count();
+                if union > 0 {
+                    let inter = target_tokens.intersection(&cand_tokens).count();
+                    score += ((inter * 50) / union) as i64;
+                }
+                if !target_artist.is_empty()
+                    && (t.artist_line().to_lowercase().contains(&target_artist)
+                        || cand_title.contains(&target_artist))
+                {
+                    score += 35;
+                }
+                if let (Some(td), Some(cd)) = (target_dur, t.duration.map(|d| d.as_secs() as i64)) {
+                    let diff = (td - cd).abs();
+                    if diff <= 3 {
+                        score += 40;
+                    } else if diff <= 10 {
+                        score += 25;
+                    } else if diff > 30 {
+                        score -= 15;
+                    }
+                }
+                (score, t)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        let out: Vec<Track> = scored.into_iter().take(10).map(|(_, t)| t).collect();
+        if !out.is_empty() {
+            self.with_cache(|c| c.put_tracks(&out))?;
+        }
+        Ok(out)
+    }
+
+    /// Нативный текст песни от провайдера (YouTube Music `MPLYt_...`).
+    pub(crate) async fn lyrics(&self, track_id: &TrackId) -> anyhow::Result<LyricsResult> {
+        let Some(provider) = self.registry.get(track_id.provider) else {
+            return Ok(LyricsResult { text: None, source: None });
+        };
+        match provider.catalog().lyrics(track_id).await {
+            Ok(res) => Ok(res),
+            Err(tmus_provider::ProviderError::Unsupported { .. }) => {
+                Ok(LyricsResult { text: None, source: None })
+            }
+            Err(err) => {
+                tracing::debug!(track = %track_id, %err, "текст песни не прочитался");
+                self.report_auth_after_reauth(provider, &err).await;
+                Err(err.into())
+            }
+        }
     }
 
     /// Профиль артиста с 10-минутным TTL-кэшем и записью `top_tracks` в SQLite.
@@ -457,6 +704,7 @@ impl App {
                         name: display_name,
                         art_url: None,
                         subtitle: None,
+                        page_url: None,
                     });
                 }
                 if fallback_name.is_none() {
@@ -484,12 +732,13 @@ impl App {
         let candidates: Vec<ArtistSummary> = found
             .into_iter()
             .filter_map(|item| match item {
-                SearchResult::Artist { provider, id, name, art_url, subtitle } => {
+                SearchResult::Artist { provider, id, name, art_url, subtitle, page_url } => {
                     Some(ArtistSummary {
                         id: ArtistId::new(provider, id),
                         name,
                         art_url,
                         subtitle,
+                        page_url,
                     })
                 }
                 _ => None,
@@ -564,6 +813,7 @@ impl App {
             subtitle: None,
             art_url: None,
             track_count: None,
+            page_url: None,
         });
         out.extend(remote);
         Ok(out)

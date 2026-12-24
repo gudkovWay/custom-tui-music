@@ -188,6 +188,12 @@ pub struct Track {
     /// Провайдерский идентификатор альбома (`MPREb_...` / SC id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album_id: Option<String>,
+    /// Число прослушиваний у провайдера (например `playback_count` SoundCloud).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plays: Option<u64>,
+    /// Год релиза (`"2024"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<String>,
 }
 
 impl Track {
@@ -224,6 +230,9 @@ pub struct Playlist {
     /// `None`, когда провайдер не сообщил размер в списке плейлистов.
     #[serde(default)]
     pub track_count: Option<u32>,
+    /// Прямая ссылка на плейлист/альбом в браузере.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
 }
 
 /// Откуда играть. `Local` возвращается, когда трек уже лежит в
@@ -401,7 +410,8 @@ impl SearchKind {
         match (self, item) {
             (Self::Tracks, SearchResult::Track(_))
             | (Self::Artists, SearchResult::Artist { .. })
-            | (Self::Playlists | Self::Albums, SearchResult::Playlist(_)) => true,
+            | (Self::Albums, SearchResult::Album(_) | SearchResult::Playlist(_))
+            | (Self::Playlists, SearchResult::Playlist(_)) => true,
             _ => false,
         }
     }
@@ -449,6 +459,7 @@ impl Rating {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SearchResult {
     Track(Track),
+    Album(Playlist),
     Playlist(Playlist),
     Artist {
         provider: ProviderId,
@@ -458,6 +469,8 @@ pub enum SearchResult {
         art_url: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subtitle: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page_url: Option<String>,
     },
 }
 
@@ -471,6 +484,16 @@ pub struct ArtistSummary {
     pub art_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+}
+
+/// Тип ленты активности артиста (репосты / лайки SoundCloud).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtistFeedKind {
+    Reposts,
+    Likes,
 }
 
 /// Тип релиза в дискографии артиста.
@@ -499,6 +522,75 @@ pub struct ArtistRelease {
     pub art_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+}
+
+/// Ответ автодополнения поиска: текстовые подсказки + прямые карточки
+/// артистов/треков (YouTube Music отдаёт их в том же ответе за ~250мс).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Suggestions {
+    pub queries: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<SearchResult>,
+}
+
+/// Текст песни от провайдера (нативный фолбэк YouTube Music `MPLYt_...`).
+/// Поле `text` всегда сериализуется (даже `null`), чтобы untagged `Payload`
+/// отличал пустой ответ `Lyrics` от `CatalogSource`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LyricsResult {
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Сводка локального профиля вкуса пользователя (из SQLite кэша, оценок и телеметрии).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TasteSummary {
+    pub cached_count: usize,
+    pub liked_count: usize,
+    pub played_count: usize,
+    pub top_artists: Vec<String>,
+    /// Доля YTM в профиле вкуса (0..=100).
+    pub ytm_share: u8,
+    /// Доля SoundCloud в профиле вкуса (0..=100).
+    pub sc_share: u8,
+}
+
+/// Рекомендованный трек с объяснением причины и нормированным баллом 0..=100.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecommendedTrack {
+    pub track: Track,
+    pub reason: String,
+    pub score: u16,
+}
+
+/// Рекомендованный артист с объяснением причины.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecommendedArtist {
+    pub artist: ArtistSummary,
+    pub reason: String,
+}
+
+/// Персональная лента `For You`: гибрид локального вкуса + мульти-провайдерных кандидатов.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecommendFeed {
+    pub summary: TasteSummary,
+    #[serde(default)]
+    pub personal_mix: Vec<RecommendedTrack>,
+    #[serde(default)]
+    pub discover_unheard: Vec<RecommendedTrack>,
+    #[serde(default)]
+    pub forgotten_gems: Vec<RecommendedTrack>,
+    #[serde(default)]
+    pub artists_for_you: Vec<RecommendedArtist>,
 }
 
 /// Полный профиль артиста: шапка, популярные треки, дискография и похожие.
@@ -760,6 +852,8 @@ mod tests {
             artist_id: None,
             artist_refs: vec![ArtistRef { name: "daryana".into(), id: Some("UC123".into()) }],
             album_id: Some("MPREb_1".into()),
+            plays: None,
+            year: None,
         };
         assert_eq!(t.primary_artist_id(), Some("UC123"));
         t.artist_id = Some("UC999".into());

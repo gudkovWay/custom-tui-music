@@ -373,6 +373,8 @@ mod tests {
             artist_id: None,
             artist_refs: Vec::new(),
             album_id: None,
+            plays: None,
+            year: None,
         };
         assert_eq!(tooltip_body_for(Some(&track)), "A — Album");
         track.album = None;
